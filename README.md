@@ -1,0 +1,92 @@
+# LLM Balance
+
+**English:** A [Kimi Code](https://www.kimi.com/code/docs/en/) plugin + macOS menu bar app that shows the remaining quota / balance of every provider configured in Kimi Code — Kimi Code plan, DeepSeek, Z.AI Coding Plan, Moonshot — in one place. Read-only, stdlib-only Python, never prints credentials.
+
+在 Kimi Code 里一键查看所有已配置提供商的余额与套餐额度，并在 macOS 菜单栏常驻显示。
+
+## 功能
+
+- 一次查询所有提供商：Kimi Code 套餐额度（5 小时 / 7 天窗口、月额度、加油包）、DeepSeek 余额、Z.AI Coding Plan 额度、Moonshot 开放平台余额
+- 直接复用 `~/.kimi-code/config.toml` 里已有的 `[providers.*]` 配置，无需重复填写密钥
+- 只读、零依赖：Python 3.8+ 标准库实现，输出中不会出现任何密钥
+- 两种使用形态：
+  - **Kimi Code 插件**：`/llm-balance:balance` 斜杠命令 + `get_balances` MCP 工具，让 Agent 在对话中查询
+  - **macOS 菜单栏应用**：每 60 秒自动刷新，按剩余量分级着色（正常 / 留意 / 不足 / 异常），点开可看每个提供商的用量条和重置时间
+
+## 支持的提供商
+
+| 提供商 | 识别方式 | 查询内容 |
+| --- | --- | --- |
+| Kimi Code | `type = "kimi"` 且使用 OAuth 登录 | 5 小时 / 7 天窗口用量、月额度（Kimi Code 部分 / 含 Kimi Work 总额）、加油包余额 |
+| Moonshot 开放平台 | `type = "kimi"` + `base_url` 为 `api.moonshot.ai` / `.cn` 且使用 `api_key` | 账户余额（充值 / 赠送） |
+| DeepSeek | `base_url` 为 `api.deepseek.com` | 账户余额（充值 / 赠送） |
+| Z.AI | `base_url` 为 `api.z.ai` / `open.bigmodel.cn` | Coding Plan 5 小时 / 月度额度 |
+
+## 安装
+
+### 方式一：安装为 Kimi Code 插件
+
+在 Kimi Code 中执行：
+
+```
+/plugins install https://github.com/SnowyyWind1998/llm-balance/tree/main/llm-balance
+```
+
+然后 `/reload` 或新开一个会话。之后在对话里输入 `/llm-balance:balance`，或直接问「余额还剩多少」即可触发 `get_balances` 工具。
+
+也可以从本地目录安装：`/plugins install /path/to/llm-balance/llm-balance`。
+
+### 方式二：macOS 菜单栏应用
+
+需要 macOS 13+、Xcode Command Line Tools（`swiftc`）和系统自带的 `python3`：
+
+```bash
+git clone https://github.com/SnowyyWind1998/llm-balance.git
+cd llm-balance
+./menubar-balance/build.sh
+open "$HOME/Applications/LLM Balance.app"
+```
+
+`build.sh` 会把编译好的 `LLM Balance.app` 安装到 `~/Applications`，并把 `balance.py` 打包进 app 的 Resources，之后可以删除源码目录。开机自启请在 系统设置 → 通用 → 登录项 中添加该 app。
+
+### 方式三：直接在命令行使用
+
+```bash
+python3 llm-balance/scripts/balance.py                   # 文本输出
+python3 llm-balance/scripts/balance.py --json            # JSON 输出（菜单栏应用使用）
+python3 llm-balance/scripts/balance.py --provider deepseek   # 只查指定提供商
+```
+
+## 凭据从哪里来
+
+插件本身不保存任何配置，按与 Kimi Code 一致的优先级读取已有凭据：
+
+1. `config.toml` 中 `[providers.<name>]` 的 `api_key`
+2. `api_key_env` 指向的环境变量
+3. OAuth：`~/.kimi-code/credentials/<key>.json` 里的 `access_token`；即将过期时通过本地运行中的 Kimi Code 桌面端触发续期，无需手动刷新
+
+默认读取 `~/.kimi-code`，可通过 `KIMI_CODE_HOME` 环境变量指定其他目录。所有查询均为只读 GET 请求。
+
+## 目录结构
+
+```
+llm-balance/            Kimi Code 插件
+  kimi.plugin.json      插件清单
+  commands/balance.md   /llm-balance:balance 斜杠命令
+  scripts/balance.py    查询 + 渲染核心
+  scripts/mcp_server.py MCP stdio 服务器（get_balances）
+menubar-balance/        macOS 菜单栏应用
+  main.swift            单文件 AppKit 实现
+  build.sh              编译并安装到 ~/Applications
+  Info.plist
+```
+
+## 常见问题
+
+- **提示「OAuth 登录已过期」**：打开 Kimi Code 桌面端或执行 `/login` 后重试。
+- **菜单栏显示「余额 !」**：通常是 `balance.py` 整体执行失败，详情见 `~/Library/Logs/LLMBalance.log`。
+- **某个提供商显示 ✗**：点开菜单可看到具体原因（凭据缺失、401、网络错误等），不影响其他提供商。
+
+## 许可证
+
+[MIT](LICENSE)

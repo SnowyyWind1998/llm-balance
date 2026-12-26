@@ -1,0 +1,24 @@
+{
+  "name": "llm-balance",
+  "version": "0.1.0",
+  "description": "查看 Kimi Code 套餐额度以及 DeepSeek / Z.AI / Moonshot 等提供商的余额",
+  "keywords": ["quota", "balance", "usage", "余额", "额度", "套餐"],
+  "license": "MIT",
+  "author": "SnowyyWind1998",
+  "homepage": "https://github.com/SnowyyWind1998/llm-balance",
+  "commands": "./commands/",
+  "mcpServers": {
+    "llm-balance": {
+      "command": "python3",
+      "args": ["./scripts/mcp_server.py"]
+    }
+  },
+  "interface": {
+    "defaultLocale": "zh-CN",
+    "displayName": "LLM Balance",
+    "shortDescription": "多提供商余额 / 套餐额度一览",
+    "longDescription": "读取 ~/.kimi-code/config.toml 中已配置的提供商，一键查询 Kimi Code 套餐额度（5 小时 / 7 天窗口、加油包）、DeepSeek 余额、Z.AI Coding Plan 额度和 Moonshot 开放平台余额。只读，不打印任何密钥。",
+    "developerName": "SnowyyWind1998",
+    "websiteURL": "https://github.com/SnowyyWind1998/llm-balance"
+  }
+}

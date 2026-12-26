@@ -1,0 +1,589 @@
+#!/usr/bin/env python3
+"""Query balance / subscription quota for the providers configured in Kimi Code.
+
+Stdlib only, Python 3.8+. Never prints credentials.
+"""
+import argparse
+import http.client
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import urlparse
+
+TIMEOUT = 10
+BAR_WIDTH = 20
+REFRESH_MARGIN = 30
+
+OAUTH_EXPIRED_HINT = "OAuth 登录已过期：请打开 Kimi Code 桌面端（或执行 /login）后重试"
+
+
+def kimi_home():
+    return Path(os.environ.get("KIMI_CODE_HOME") or Path.home() / ".kimi-code")
+
+
+# ---------- minimal TOML reader for [providers.*] ----------
+
+def _strip_comment(line):
+    quote = None
+    for i, ch in enumerate(line):
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "#":
+            return line[:i]
+    return line
+
+
+def _split_dotted(s):
+    parts, cur, quote = [], "", None
+    for ch in s:
+        if quote:
+            if ch == quote:
+                quote = None
+            else:
+                cur += ch
+        elif ch in "\"'":
+            quote = ch
+        elif ch == ".":
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    parts.append(cur)
+    return parts
+
+
+def _unquote(v):
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        return v[1:-1]
+    return v
+
+
+def parse_providers(path):
+    providers = {}
+    if not path.exists():
+        return providers
+    current = None
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = _strip_comment(raw).strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            parts = _split_dotted(line[1:-1])
+            if len(parts) == 2 and parts[0] == "providers":
+                current = providers.setdefault(parts[1], {"name": parts[1], "env": {}})
+            elif len(parts) == 3 and parts[0] == "providers" and parts[2] in ("oauth", "env"):
+                current = providers.setdefault(parts[1], {"name": parts[1], "env": {}}).setdefault(parts[2], {})
+            else:
+                current = None
+            continue
+        m = re.match(r"^([A-Za-z0-9_-]+)\s*=\s*(.+)$", line)
+        if not m or current is None:
+            continue
+        key, val = m.group(1), m.group(2).strip()
+        if val.startswith("["):
+            try:
+                val = json.loads(val.replace("'", '"'))
+            except ValueError:
+                val = []
+        elif isinstance(current, dict):
+            val = _unquote(val) if val.startswith(("\"", "'")) else val
+        current[key] = val
+    for p in providers.values():
+        p.setdefault("type", "")
+        p.setdefault("base_url", "")
+        p.setdefault("api_key", "")
+        p.setdefault("api_key_env", "")
+        p.setdefault("display_name", "")
+    return providers
+
+
+def resolve_credential(home, provider):
+    """Return (api_key, oauth_meta, credential_path). Priority follows the Kimi Code docs."""
+    if provider.get("api_key"):
+        return provider["api_key"], None, None
+    if provider.get("api_key_env"):
+        return os.environ.get(provider["api_key_env"]) or None, None, None
+    oauth = provider.get("oauth") or {}
+    key = oauth.get("key")
+    if key:
+        candidates = [home / "credentials" / key, home / "credentials" / f"{key}.json"]
+        if "/" in key:
+            stripped = key.split("/", 1)[-1]
+            candidates += [home / "credentials" / stripped, home / "credentials" / f"{stripped}.json"]
+        for cand in candidates:
+            if cand.exists():
+                try:
+                    data = json.loads(cand.read_text(encoding="utf-8"))
+                    return data.get("access_token"), data, cand
+                except (OSError, ValueError):
+                    continue
+        return None, {"missing": key}, None
+    return None, None, None
+
+
+def local_server(home):
+    """The running Kimi Code desktop/web server as (base_url, token), or None.
+
+    auth.kimi.com does not accept the refresh_token grant, but the local server's
+    /api/v1/oauth/usage route makes Kimi Code refresh its own OAuth credential as a
+    side effect, so that is the only way to renew an expired access_token.
+    """
+    token_path = home / "server.token"
+    instances_dir = home / "server" / "instances"
+    if not token_path.exists() or not instances_dir.is_dir():
+        return None
+    instances = sorted(instances_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not instances:
+        return None
+    try:
+        info = json.loads(instances[0].read_text(encoding="utf-8"))
+        token = token_path.read_text(encoding="utf-8").strip()
+        if not token:
+            return None
+        return f"http://{info.get('host') or '127.0.0.1'}:{info['port']}", token
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def renew_oauth_via_local_server(home, path):
+    """Ask the local Kimi Code server for usage so Kimi Code renews its own OAuth token.
+
+    The server may answer with kind "error" when its own upstream call fails even though
+    the token on disk was renewed, so success is decided by the credential file, not by
+    the response. Returns (renewed, detail).
+    """
+    server = local_server(home)
+    if not server:
+        return False, "未找到运行中的 Kimi Code 桌面端本地服务"
+    base_url, token = server
+    detail = ""
+    try:
+        data = http_get_json(f"{base_url}/api/v1/oauth/usage", {"Authorization": f"Bearer {token}"})
+        payload = data.get("data") if isinstance(data.get("data"), dict) else data
+        if payload.get("kind") != "ok":
+            detail = str(payload.get("message") or payload.get("errorCode") or payload.get("kind") or "").strip()
+    except (HttpError, ConnectionError, ValueError) as e:
+        detail = str(e)
+    try:
+        current = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        current = {}
+    renewed = bool(current.get("access_token")) and (current.get("expires_at") or 0) > datetime.now().timestamp() + REFRESH_MARGIN
+    return renewed, detail
+
+
+# ---------- HTTP ----------
+
+class HttpError(Exception):
+    def __init__(self, code, body):
+        super().__init__(f"HTTP {code}: {body}")
+        self.code = code
+
+
+def http_get_json(url, headers, attempts=3):
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "llm-balance/0.1", **headers})
+    for attempt in range(attempts):
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "replace")
+            try:
+                body = json.loads(body).get("error", {}).get("message", body)
+            except (ValueError, AttributeError):
+                pass
+            raise HttpError(e.code, str(body)[:200]) from None
+        except urllib.error.URLError as e:
+            # Apple's Python 3.9 TLS stack intermittently gets "EOF occurred in violation of
+            # protocol" from the Kimi hosts; a fresh connection succeeds.
+            last = ConnectionError(f"网络错误: {e.reason}")
+        except (http.client.HTTPException, TimeoutError, OSError) as e:
+            last = ConnectionError(f"网络错误: {e}")
+        except ValueError:
+            raise ValueError("响应不是合法 JSON") from None
+        if attempt + 1 < attempts:
+            time.sleep(0.5 * (attempt + 1))
+    raise last
+
+
+# ---------- adapters ----------
+
+def _ratio_from_detail(detail):
+    try:
+        limit, remaining = float(detail["limit"]), float(detail["remaining"])
+        if limit <= 0:
+            return None
+        return max(0.0, 1.0 - remaining / limit)
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        return None
+
+
+def parse_kimi_code(data):
+    windows = []
+    # New plans have no weekly window; legacy plans still report limit_7d. Order by scope:
+    # rate window first, then the Kimi Code monthly quota, then the shared monthly total.
+    labels = [
+        ("limit_5h", "5 小时窗口"),
+        ("limit_7d", "7 天窗口"),
+        ("limit_month_code", "月额度（Kimi Code）"),
+        ("limit_month_total", "月总额度（含 Kimi Work）"),
+    ]
+    usages = data.get("usages") or {}
+    total_month = usages.get("limit_month_total") if isinstance(usages.get("limit_month_total"), dict) else {}
+    code_month = usages.get("limit_month_code") if isinstance(usages.get("limit_month_code"), dict) else {}
+    # Both monthly ratios are measured against the same pool, so they become one stacked
+    # bar: Kimi Code's share, everything else (Kimi Work etc.), and the remainder.
+    stacked = isinstance(total_month.get("used_ratio"), (int, float)) and isinstance(code_month.get("used_ratio"), (int, float))
+    ordered = [key for key, _ in labels if key in usages] + [key for key in usages if key not in dict(labels)]
+    for key in ordered:
+        val = usages[key]
+        if stacked and key in ("limit_month_total", "limit_month_code"):
+            continue
+        if isinstance(val, dict):
+            windows.append({"label": dict(labels).get(key, key), "used_ratio": val.get("used_ratio"), "reset": val.get("reset_time")})
+    if stacked:
+        windows.insert(1 if windows else 0, {
+            "label": "月额度",
+            "used_ratio": total_month["used_ratio"],
+            "reset": total_month.get("reset_time"),
+            "segments": [
+                {"label": "Kimi Code", "ratio": code_month["used_ratio"]},
+                {"label": "Kimi Work 等", "ratio": max(0.0, total_month["used_ratio"] - code_month["used_ratio"])},
+            ],
+        })
+    if not windows:
+        for item in data.get("limits") or []:
+            window, detail = item.get("window") or {}, item.get("detail") or {}
+            if "MINUTE" in str(window.get("timeUnit", "")):
+                label = f"{window.get('duration')} 分钟窗口"
+            else:
+                label = f"{window.get('duration')} {window.get('timeUnit', '')}".strip()
+            windows.append({"label": label, "used_ratio": _ratio_from_detail(detail), "reset": detail.get("resetTime")})
+    extras = []
+    wallet = data.get("booster_wallet") or {}
+    left, total = wallet.get("combinedMoneyLeft") or {}, wallet.get("combinedMoneyTotal") or {}
+    if left.get("priceInCents") is not None:
+        currency = left.get("currency", "")
+        status = wallet.get("status")
+        suffix = "（未启用）" if status == "STATUS_DISABLED" else (f"（{status}）" if status and status != "STATUS_ACTIVE" else "")
+        extras.append(f"加油包 {currency} {int(left['priceInCents']) / 100:.2f} / {int(total.get('priceInCents', 0)) / 100:.2f}{suffix}")
+    plan = data.get("tier") or data.get("plan") or data.get("subscription")
+    return {"kind": "quota", "windows": windows, "extras": extras, "plan": plan}
+
+
+def parse_moonshot_balance(data):
+    d = data.get("data") or {}
+    balances = [{
+        "currency": "CNY",
+        "total": d.get("available_balance"),
+        "granted": d.get("voucher_balance"),
+        "topped_up": d.get("cash_balance"),
+    }] if d else []
+    return {"kind": "balance", "balances": balances, "windows": []}
+
+
+def parse_deepseek(data):
+    balances = [{
+        "currency": b.get("currency", ""),
+        "total": b.get("total_balance"),
+        "granted": b.get("granted_balance"),
+        "topped_up": b.get("topped_up_balance"),
+    } for b in data.get("balance_infos") or []]
+    return {"kind": "balance", "balances": balances, "windows": []}
+
+
+ZAI_UNITS = {3: "小时", 6: "周"}
+
+
+def parse_zai(data):
+    d = data.get("data") or {}
+    windows = []
+    for lim in d.get("limits") or []:
+        unit, number = lim.get("unit"), lim.get("number")
+        unit_name = ZAI_UNITS.get(unit, f"unit{unit}")
+        label = unit_name if number == 1 else f"{number} {unit_name}"
+        windows.append({
+            "label": label,
+            "used_ratio": (lim.get("percentage") or 0) / 100.0 if lim.get("percentage") is not None else None,
+            "used": lim.get("currentValue"),
+            "total": lim.get("usage"),
+            "reset": lim.get("nextResetTime"),
+        })
+    return {"kind": "quota", "windows": windows, "extras": [], "plan": d.get("level")}
+
+
+ADAPTERS = {
+    "kimi-code": ("套餐额度", parse_kimi_code),
+    "moonshot": ("开放平台余额", parse_moonshot_balance),
+    "deepseek": ("余额", parse_deepseek),
+    "zai": ("套餐额度", parse_zai),
+}
+
+
+def pick_adapter(provider):
+    ptype = provider.get("type", "")
+    host = urlparse(provider.get("base_url", "")).hostname or ""
+    if ptype == "kimi":
+        if not provider.get("oauth") and (host.endswith("moonshot.ai") or host.endswith("moonshot.cn")):
+            return "moonshot"
+        return "kimi-code"
+    if host.endswith("deepseek.com"):
+        return "deepseek"
+    if host.endswith("z.ai") or host.endswith("bigmodel.cn"):
+        return "zai"
+    return None
+
+
+def build_url(adapter, base_url):
+    base = base_url.rstrip("/")
+    if adapter == "kimi-code":
+        return f"{base or 'https://api.kimi.com/coding/v1'}/usages"
+    if adapter == "moonshot":
+        return f"{base or 'https://api.moonshot.ai/v1'}/users/me/balance"
+    if adapter == "deepseek":
+        return f"{base[:-3] if base.endswith('/v1') else base or 'https://api.deepseek.com'}/user/balance"
+    if adapter == "zai":
+        host = urlparse(base).hostname or "api.z.ai"
+        return f"https://{host}/api/monitor/usage/quota/limit"
+    return base
+
+
+def query_provider(home, provider):
+    name = provider["name"]
+    adapter = pick_adapter(provider)
+    if provider.get("display_name"):
+        display = provider["display_name"]
+    elif name.startswith("managed:") and adapter == "kimi-code":
+        display = "Kimi Code"
+    else:
+        display = name
+    result = {"name": name, "display": display, "adapter": adapter, "ok": False, "error": None}
+    if not adapter:
+        host = urlparse(provider.get("base_url", "")).hostname or ""
+        result["error"] = f"暂不支持该提供商（type={provider.get('type')}, host={host or '未设置'}）"
+        return result
+    kind_label, parser = ADAPTERS[adapter]
+    api_key, oauth_meta, cred_path = resolve_credential(home, provider)
+    if not api_key:
+        if oauth_meta and oauth_meta.get("missing"):
+            result["error"] = f"未找到 OAuth 凭据文件 credentials/{oauth_meta['missing']}.json，请先 /login"
+        else:
+            result["error"] = "未配置凭据（api_key / api_key_env / OAuth 均为空）"
+        return result
+    if cred_path and (oauth_meta.get("expires_at") or 0) <= datetime.now().timestamp() + REFRESH_MARGIN:
+        renewed, detail = renew_oauth_via_local_server(home, cred_path)
+        if not renewed:
+            hint = "未找到运行中的 Kimi Code 桌面端" if detail.startswith("未找到") else f"本地服务未能续期（{detail}）"
+            result["error"] = f"OAuth 登录已过期：{hint}，请确认桌面端网络正常或执行 /login"
+            return result
+        try:
+            oauth_meta = json.loads(cred_path.read_text(encoding="utf-8"))
+            api_key = oauth_meta.get("access_token")
+        except (OSError, ValueError):
+            api_key = None
+        if not api_key:
+            result["error"] = OAUTH_EXPIRED_HINT
+            return result
+    url = build_url(adapter, provider.get("base_url", ""))
+    try:
+        data = http_get_json(url, {"Authorization": f"Bearer {api_key}"})
+        result.update(parser(data))
+        result["ok"] = True
+    except HttpError as e:
+        result["error"] = OAUTH_EXPIRED_HINT if e.code == 401 else str(e)
+    except (ConnectionError, ValueError) as e:
+        result["error"] = str(e)
+    result["kind_label"] = kind_label
+    return result
+
+
+def fetch_all(only=None):
+    home = kimi_home()
+    providers = parse_providers(home / "config.toml")
+    if only:
+        providers = {k: v for k, v in providers.items() if k in only or k.split("/")[-1] in only}
+    if not providers:
+        return []
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        return list(pool.map(lambda p: query_provider(home, p), providers.values()))
+
+
+# ---------- rendering ----------
+
+def fmt_time(value):
+    if value is None:
+        return ""
+    try:
+        if isinstance(value, (int, float)):
+            dt = datetime.fromtimestamp(value / 1000 if value > 1e11 else value)
+        else:
+            dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            dt = dt.astimezone()
+        return dt.strftime("%m-%d %H:%M")
+    except (ValueError, OverflowError, OSError):
+        return str(value)
+
+
+def bar(ratio, width=BAR_WIDTH):
+    if ratio is None:
+        return ""
+    filled = round(max(0.0, min(1.0, float(ratio))) * width)
+    return "█" * filled + "░" * (width - filled)
+
+
+def stacked_bar(segments, width):
+    total = sum(s["ratio"] for s in segments)
+    filled = round(max(0.0, min(1.0, total)) * width)
+    marks = ["█", "▓", "▒"]
+    out = ""
+    for index, segment in enumerate(segments):
+        share = round(filled * segment["ratio"] / total) if total else 0
+        out += marks[index % len(marks)] * share
+    return out + "░" * max(0, width - len(out))
+
+
+def segment_caption(segments):
+    return " · ".join(f"{s['label']} {s['ratio'] * 100:.2f}%" for s in segments)
+
+
+def render_window(w, compact=False):
+    ratio = w.get("used_ratio")
+    segments = w.get("segments") or []
+    if compact:
+        parts = [w["label"], stacked_bar(segments, 10) if segments else bar(ratio, 10)]
+        if segments:
+            parts.append(segment_caption(segments))
+        elif ratio is not None:
+            parts.append(f"{ratio * 100:.1f}%")
+        if w.get("used") is not None and w.get("total") is not None:
+            parts.append(f"{w['used']}/{w['total']}")
+        reset = fmt_time(w.get("reset"))
+        if reset:
+            parts.append(f"重置 {reset}")
+        return "  ".join(parts)
+    parts = [f"  {w['label']:<10}"]
+    if segments:
+        parts.append(f"{stacked_bar(segments, BAR_WIDTH)} 已用 {ratio * 100:.1f}%  {segment_caption(segments)}")
+    else:
+        b = bar(ratio)
+        if b:
+            parts.append(f"{b} 已用 {ratio * 100:5.1f}%")
+    if w.get("used") is not None and w.get("total") is not None:
+        parts.append(f"已用 {w['used']}/{w['total']}")
+    reset = fmt_time(w.get("reset"))
+    if reset:
+        parts.append(f"重置 {reset}")
+    return "  ".join(parts)
+
+
+def render(results, compact=False):
+    lines = []
+    for r in results:
+        title = f"{r['display']} ({r['name']})"
+        if not r["ok"]:
+            lines.append(f"✗ {title}")
+            lines.append(f"  错误: {r['error']}")
+            lines.append("")
+            continue
+        if compact:
+            header = f"✓ {r['display']}  [{r['kind_label']}" + (f" · {r['plan']}]" if r.get("plan") else "]")
+        else:
+            header = f"✓ {title}  [{r['kind_label']}]"
+            if r.get("plan"):
+                header += f" 套餐: {r['plan']}"
+        lines.append(header)
+        for w in r.get("windows") or []:
+            lines.append(render_window(w, compact))
+        for b in r.get("balances") or []:
+            amount = f"{b['currency']} {float(b['total']):.2f}" if b.get("total") is not None else "未知"
+            detail = f"（充值 {b['topped_up']} / 赠送 {b['granted']}）" if b.get("granted") is not None else ""
+            lines.append((f"{amount}{detail}" if compact else f"  可用余额 {amount} {detail}").rstrip())
+        for extra in r.get("extras") or []:
+            lines.append(extra if compact else f"  {extra}")
+        if not r.get("windows") and not r.get("balances") and not r.get("extras"):
+            lines.append("（接口未返回任何额度 / 余额字段）" if compact else "  （接口未返回任何额度 / 余额字段）")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+SHORT_LABELS = {"kimi-code": "K", "deepseek": "¥", "zai": "Z", "moonshot": "¥"}
+LEVEL_RANK = {"ok": 0, "warn": 1, "err": 2, "crit": 3}
+
+
+def summarize(results):
+    """Compact menu-bar title split into per-provider segments, each with its own level.
+
+    Returns (title, overall_level, segments). Segments let the menu bar colour each
+    provider independently: "ok" follows the system colour, "warn" / "err" / "crit"
+    escalate. Separators carry the level "sep".
+    """
+    parts, level = [], "ok"
+
+    def bump(new):
+        nonlocal level
+        if LEVEL_RANK[new] > LEVEL_RANK[level]:
+            level = new
+
+    for r in results:
+        short = SHORT_LABELS.get(r.get("adapter"), "?")
+        if not r["ok"]:
+            parts.append((f"{short} !", "err"))
+            bump("err")
+            continue
+        if r.get("windows"):
+            ratios = [w.get("used_ratio") for w in r["windows"] if w.get("used_ratio") is not None]
+            if not ratios:
+                parts.append((short, "ok"))
+                continue
+            remaining = max(0.0, 1.0 - max(ratios))
+            seg_level = "crit" if remaining < 0.10 else "warn" if remaining < 0.30 else "ok"
+            parts.append((f"{short} {round(remaining * 100)}%", seg_level))
+            bump(seg_level)
+            continue
+        amounts = [float(b["total"]) for b in r.get("balances") or [] if b.get("total") is not None]
+        if not amounts:
+            parts.append((short, "ok"))
+            continue
+        amount = sum(amounts)
+        seg_level = "crit" if amount < 10 else "warn" if amount < 100 else "ok"
+        parts.append((f"¥{amount:.0f}" if amount >= 100 else f"¥{amount:.1f}", seg_level))
+        bump(seg_level)
+
+    segments = []
+    for index, (text, seg_level) in enumerate(parts):
+        if index:
+            segments.append({"text": " · ", "level": "sep"})
+        segments.append({"text": text, "level": seg_level})
+    return "".join(s["text"] for s in segments), level, segments
+
+
+def main():
+    ap = argparse.ArgumentParser(description="查看 Kimi Code 已配置提供商的余额 / 套餐额度")
+    ap.add_argument("--json", action="store_true", help="输出 JSON（含菜单栏用的 title / status / text）")
+    ap.add_argument("--provider", action="append", default=[], help="只查询指定提供商（可重复）")
+    args = ap.parse_args()
+    results = fetch_all(args.provider or None)
+    if args.json:
+        title, status, segments = summarize(results)
+        print(json.dumps({"title": title, "status": status, "segments": segments, "text": render(results, compact=True) if results else "", "results": results}, ensure_ascii=False, indent=2))
+    elif not results:
+        print("没有在 config.toml 里找到任何提供商")
+        sys.exit(1)
+    else:
+        sys.stdout.write(render(results))
+
+
+if __name__ == "__main__":
+    main()
