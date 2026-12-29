@@ -382,6 +382,7 @@ enum LineText {
 final class RowView: NSView {
     private let kind: RowKind
     private let spinner = NSProgressIndicator()
+    var providerName: String?
 
     private var contentLeft: CGFloat { 20 }
     private var contentRight: CGFloat { bounds.width - 20 }
@@ -406,6 +407,20 @@ final class RowView: NSView {
     }
 
     override var isFlipped: Bool { true }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        nextResponder?.mouseDown(with: event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        nextResponder?.mouseDragged(with: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        nextResponder?.mouseUp(with: event)
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         effectiveAppearance.performAsCurrentDrawingAppearance {
@@ -729,9 +744,219 @@ final class RowView: NSView {
 
 // MARK: - App
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class FlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+final class HairlineView: NSView {
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.separatorColor.withAlphaComponent(0.5).setFill()
+        dirtyRect.fill()
+    }
+}
+
+final class PopoverContainerView: NSView {
+    var onShortcut: ((String) -> Void)?
+    override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 {
+            onShortcut?("escape")
+            return
+        }
+        if event.modifierFlags.contains(.command) {
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "r": onShortcut?("refresh"); return
+            case "c": onShortcut?("copy"); return
+            case "q": onShortcut?("quit"); return
+            default: break
+            }
+        }
+        super.keyDown(with: event)
+    }
+}
+
+final class DraggableStackView: NSView {
+    private struct Item {
+        let name: String?
+        let view: RowView
+        let height: CGFloat
+    }
+
+    private var items: [Item] = []
+    private var visualOrder: [Int] = []
+    private var activeIndex: Int = -1
+    private var downIndex: Int = -1
+    private var downPoint: NSPoint = .zero
+    private var downOriginY: CGFloat = 0
+    private(set) var isDragging = false
+    var onReorder: (([String]) -> Void)?
+
+    override var isFlipped: Bool { true }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil))
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func setItems(_ rows: [(name: String?, view: RowView)]) {
+        for sub in subviews { sub.removeFromSuperview() }
+        items = rows.map { Item(name: $0.name, view: $0.view, height: $0.view.frame.height) }
+        visualOrder = Array(items.indices)
+        for item in items {
+            addSubview(item.view)
+        }
+        let h = items.reduce(0) { $0 + $1.height }
+        frame = NSRect(x: frame.origin.x, y: frame.origin.y, width: menuWidth, height: h)
+        layoutVisual(animated: false, keepIndex: -1)
+    }
+
+    private func slotYs() -> [CGFloat] {
+        var ys = [CGFloat](repeating: 0, count: items.count)
+        var y: CGFloat = 0
+        for idx in visualOrder {
+            ys[idx] = y
+            y += items[idx].height
+        }
+        return ys
+    }
+
+    private func layoutVisual(animated: Bool, keepIndex: Int) {
+        let ys = slotYs()
+        for i in items.indices where i != keepIndex {
+            let target = NSPoint(x: 0, y: ys[i])
+            if animated {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.16
+                    items[i].view.animator().setFrameOrigin(target)
+                }
+            } else {
+                items[i].view.setFrameOrigin(target)
+            }
+        }
+    }
+
+    private func hitItem(at p: NSPoint) -> Int? {
+        for idx in visualOrder.reversed() where items[idx].view.frame.contains(p) {
+            return idx
+        }
+        return nil
+    }
+
+    private func autoScrollIfNeeded(_ p: NSPoint) {
+        guard let sv = enclosingScrollView else { return }
+        let clip = sv.contentView
+        let visMinY = clip.bounds.minY
+        let visH = clip.bounds.height
+        let maxScroll = max(0, frame.height - visH)
+        var target: CGFloat?
+        if p.y < visMinY + 28 {
+            target = max(0, visMinY - 14)
+        } else if p.y > visMinY + visH - 28 {
+            target = min(maxScroll, visMinY + 14)
+        }
+        if let ty = target, abs(ty - visMinY) > 0.5 {
+            clip.scroll(to: NSPoint(x: 0, y: ty))
+            sv.reflectScrolledClipView(clip)
+        }
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        if !isDragging, let hit = hitItem(at: p), items[hit].name != nil {
+            NSCursor.openHand.set()
+        } else if !isDragging {
+            NSCursor.arrow.set()
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if !isDragging { NSCursor.arrow.set() }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        activeIndex = -1
+        isDragging = false
+        guard items.count >= 2, let hit = hitItem(at: p), items[hit].name != nil else {
+            downIndex = -1
+            return
+        }
+        downIndex = hit
+        downPoint = p
+        downOriginY = items[hit].view.frame.origin.y
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard downIndex >= 0 else { return }
+        let p = convert(event.locationInWindow, from: nil)
+        if !isDragging {
+            guard abs(p.y - downPoint.y) >= 4 else { return }
+            isDragging = true
+            activeIndex = downIndex
+            let dv = items[activeIndex].view
+            dv.alphaValue = 0.88
+            addSubview(dv, positioned: .above, relativeTo: nil)
+            NSCursor.closedHand.set()
+        }
+        autoScrollIfNeeded(p)
+        let totalH = items.reduce(0) { $0 + $1.height }
+        let maxY = max(0, totalH - items[activeIndex].height)
+        let newY = min(max(downOriginY + (p.y - downPoint.y), -6), maxY + 6)
+        items[activeIndex].view.setFrameOrigin(NSPoint(x: 0, y: newY))
+
+        let others = visualOrder.filter { $0 != activeIndex }
+        var cy: CGFloat = 0
+        var centers: [CGFloat] = []
+        for i in others {
+            centers.append(cy + items[i].height / 2)
+            cy += items[i].height
+        }
+        let draggedCenter = newY + items[activeIndex].height / 2
+        var insertAt = others.count
+        for (j, center) in centers.enumerated() where draggedCenter < center {
+            insertAt = j
+            break
+        }
+        var newOrder = others
+        newOrder.insert(activeIndex, at: insertAt)
+        if newOrder != visualOrder {
+            visualOrder = newOrder
+            layoutVisual(animated: true, keepIndex: activeIndex)
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard downIndex >= 0 else { return }
+        let wasDragging = isDragging
+        let finishedActive = activeIndex
+        if wasDragging, finishedActive >= 0 {
+            items[finishedActive].view.alphaValue = 1.0
+            layoutVisual(animated: false, keepIndex: -1)
+        }
+        downIndex = -1
+        activeIndex = -1
+        isDragging = false
+        NSCursor.arrow.set()
+        guard wasDragging, finishedActive >= 0 else { return }
+        let names = visualOrder.compactMap { items[$0].name }
+        if names.count == items.count {
+            onReorder?(names)
+        }
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem!
-    private let menu = NSMenu()
+    private var popover: NSPopover!
+    private var scrollView: NSScrollView!
+    private var providerStack: DraggableStackView!
+    private var copyButton: NSButton?
     private let worker = DispatchQueue(label: "local.llm-balance.refresh")
     private var timer: Timer?
     private var refreshing = false
@@ -740,19 +965,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastStatus = "ok"
     private var lastError: String?
     private var lastRefresh: Date?
-    private var menuIsOpen = false
-    private var pendingTitle: [TitleSegment]?
-    private var refreshItem: NSMenuItem?
+    private var lastTitleByName: [String: TitleSegment] = [:]
+    private var providerOrder: [String] = []
+
+    private let orderDefaultsKey = "providerOrder"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        providerOrder = UserDefaults.standard.stringArray(forKey: orderDefaultsKey) ?? []
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        menu.delegate = self
-        rebuildMenu()
         if let button = statusItem.button {
             button.target = self
             button.action = #selector(statusItemClicked)
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
+        setupPopover()
         setStatus([TitleSegment(text: "余额 …", level: "ok")])
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: refreshInterval, repeats: true) { [weak self] _ in
@@ -761,32 +987,83 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         log("launched")
         if CommandLine.arguments.contains("--show-menu") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-                self?.statusItemClicked()
+                guard let self = self, !self.popover.isShown else { return }
+                self.openPopup()
             }
         }
     }
 
-    // The button has no menu attached: opening the menu explicitly via popUp is the only
-    // path that reliably displays it here (button.menu never opened on click or AXPress).
+    private func setupPopover() {
+        let container = PopoverContainerView(frame: NSRect(x: 0, y: 0, width: menuWidth, height: 200))
+
+        let sv = NSScrollView(frame: container.bounds)
+        sv.drawsBackground = false
+        sv.borderType = .noBorder
+        sv.hasVerticalScroller = true
+        sv.autohidesScrollers = true
+        sv.scrollerStyle = .overlay
+        let doc = FlippedView(frame: NSRect(x: 0, y: 0, width: menuWidth, height: 200))
+        sv.documentView = doc
+        container.addSubview(sv)
+        scrollView = sv
+
+        let stack = DraggableStackView(frame: .zero)
+        stack.onReorder = { [weak self] names in self?.applyDragOrder(names) }
+        doc.addSubview(stack)
+        providerStack = stack
+
+        container.onShortcut = { [weak self] action in
+            guard let self = self else { return }
+            switch action {
+            case "escape": self.closePopup()
+            case "refresh": self.refreshNow()
+            case "copy": self.copyAll()
+            case "quit": self.quit()
+            default: break
+            }
+        }
+
+        let vc = NSViewController()
+        vc.view = container
+        let po = NSPopover()
+        po.contentViewController = vc
+        po.behavior = .transient
+        po.animates = false
+        po.delegate = self
+        po.contentSize = NSSize(width: menuWidth, height: 200)
+        popover = po
+    }
+
     @objc private func statusItemClicked() {
         log("status item clicked")
+        if popover != nil && popover.isShown {
+            closePopup()
+        } else {
+            openPopup()
+        }
+    }
+
+    private func openPopup() {
         rebuildMenu()
-        guard let button = statusItem.button, let window = button.window else {
-            log("no status item frame")
+        guard let button = statusItem.button else {
+            log("no status item button")
             return
         }
-        let itemRect = window.convertToScreen(button.convert(button.bounds, to: nil))
-        // The popup's arrow sits at the menu's horizontal centre, so centre the menu under the
-        // item (not hanging from its left edge) and clamp it to the visible screen.
-        let width = menu.size.width
-        let screen = NSScreen.screens.first { $0.frame.contains(NSPoint(x: itemRect.midX, y: itemRect.midY)) } ?? NSScreen.main
-        var originX = itemRect.midX - width / 2
-        if let screen = screen {
-            originX = min(max(originX, screen.visibleFrame.minX), screen.visibleFrame.maxX - width)
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        if let container = popover.contentViewController?.view {
+            container.window?.makeFirstResponder(container)
         }
-        menu.popUp(positioning: nil, at: NSPoint(x: originX, y: itemRect.minY), in: nil)
-        log("menu dismissed originX=\(Int(originX)) itemMidX=\(Int(itemRect.midX)) width=\(Int(width))")
+        log("popup opened height=\(Int(popover.contentSize.height))")
         refresh()
+    }
+
+    private func closePopup() {
+        guard popover != nil, popover.isShown else { return }
+        popover.performClose(nil)
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        log("popup closed")
     }
 
     private func refresh() {
@@ -803,16 +1080,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private func sortByProviderOrder(_ results: [ProviderResult]) -> [ProviderResult] {
+        var rank: [String: Int] = [:]
+        for (i, name) in providerOrder.enumerated() where rank[name] == nil { rank[name] = i }
+        return results.enumerated().sorted { a, b in
+            let ra = rank[a.element.name] ?? Int.max
+            let rb = rank[b.element.name] ?? Int.max
+            if ra != rb { return ra < rb }
+            return a.offset < b.offset
+        }.map { $0.element }
+    }
+
+    private func cacheTitleSegments(results: [ProviderResult], segments: [TitleSegment]?) {
+        guard let segments = segments else { return }
+        let nonSep = segments.filter { ($0.level ?? "") != "sep" }
+        guard nonSep.count == results.count else { return }
+        for (i, r) in results.enumerated() { lastTitleByName[r.name] = nonSep[i] }
+    }
+
+    private func currentTitleSegments() -> [TitleSegment] {
+        var out: [TitleSegment] = []
+        for r in lastResults where lastTitleByName[r.name] != nil {
+            if !out.isEmpty { out.append(TitleSegment(text: " · ", level: "sep")) }
+            out.append(lastTitleByName[r.name]!)
+        }
+        if out.isEmpty {
+            return [TitleSegment(text: "余额 …", level: "ok")]
+        }
+        return out
+    }
+
+    private func applyDragOrder(_ names: [String]) {
+        let visible = Set(names)
+        providerOrder = names + providerOrder.filter { !visible.contains($0) }
+        UserDefaults.standard.set(providerOrder, forKey: orderDefaultsKey)
+        lastResults = sortByProviderOrder(lastResults)
+        log("reordered \(names.joined(separator: ","))")
+        setStatus(currentTitleSegments())
+        rebuildMenu()
+    }
+
     private func apply(_ payload: Payload) {
         refreshing = false
         let results = payload.results ?? []
-        let failures = results.filter { !$0.ok }
-        lastResults = results
+        cacheTitleSegments(results: results, segments: payload.segments)
+        lastResults = sortByProviderOrder(results)
         lastText = payload.text
+        let failures = results.filter { !$0.ok }
         if !failures.isEmpty {
             let details = failures.map { "\($0.display): \($0.error ?? "unknown")" }.joined(separator: "; ")
             // A transient failure right after a good snapshot keeps the last title; the
-            // menu still shows the error so nothing is hidden.
+            // panel still shows the error so nothing is hidden.
             if lastError == nil, let lastRefresh = lastRefresh, Date().timeIntervalSince(lastRefresh) < staleGrace {
                 rebuildMenu()
                 log("degraded \(payload.title) — \(details)")
@@ -820,15 +1138,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             lastStatus = payload.status
             lastRefresh = Date()
-            show(payload.segments ?? [TitleSegment(text: payload.title, level: payload.status)])
+            let titleSegments = currentTitleSegments()
+            show(titleSegments.count > 1 ? titleSegments : (payload.segments ?? [TitleSegment(text: payload.title, level: payload.status)]))
             log("failed \(payload.title) — \(details)")
             return
         }
         lastStatus = payload.status
         lastError = nil
         lastRefresh = Date()
-        show(payload.segments ?? [TitleSegment(text: payload.title, level: payload.status)])
-        log("ok \(payload.title)")
+        let titleSegments = currentTitleSegments()
+        show(titleSegments)
+        log("ok \(titleSegments.map { $0.text }.joined())")
     }
 
     private func applyError(_ message: String) {
@@ -846,16 +1166,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         log("error \(message)")
     }
 
-    // Updating the status item while its menu is open makes AppKit dismiss the menu,
-    // so the title change is deferred until the menu closes.
     private func show(_ segments: [TitleSegment]?) {
         rebuildMenu()
-        guard let segments = segments else { return }
-        if menuIsOpen {
-            pendingTitle = segments
-        } else {
-            setStatus(segments)
-        }
+        if let segments = segments { setStatus(segments) }
     }
 
     // Each segment carries its own level so one low provider does not tint the whole
@@ -877,79 +1190,97 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.button?.attributedTitle = title
     }
 
-    func menuWillOpen(_ menu: NSMenu) {
-        menuIsOpen = true
-        log("menu will open")
-        refresh()
-    }
-
-    func menuDidOpen(_ menu: NSMenu) {
-        log("menu did open")
-    }
-
-    func menuDidClose(_ menu: NSMenu) {
-        menuIsOpen = false
-        log("menu did close")
-        if let title = pendingTitle {
-            pendingTitle = nil
-            setStatus(title)
-        }
+    private func makeActionButton(_ title: String, action: Selector) -> NSButton {
+        let b = NSButton(title: title, target: self, action: action)
+        b.bezelStyle = .rounded
+        b.controlSize = .small
+        b.font = sysFont(11)
+        return b
     }
 
     private func rebuildMenu() {
-        menu.removeAllItems()
+        guard popover != nil, let doc = scrollView.documentView, let stack = providerStack else { return }
+        if stack.isDragging { return }
+        let savedScrollY = scrollView.contentView.bounds.origin.y
+        for sub in doc.subviews where sub !== stack { sub.removeFromSuperview() }
 
-        addRow(.masthead(status: lastStatus, failed: lastError != nil))
-        menu.addItem(.separator())
+        var y: CGFloat = 0
+        let masthead = RowView(kind: .masthead(status: lastStatus, failed: lastError != nil))
+        masthead.setFrameOrigin(NSPoint(x: 0, y: y))
+        doc.addSubview(masthead)
+        y += masthead.frame.height
 
+        let line = HairlineView(frame: NSRect(x: 14, y: y, width: menuWidth - 28, height: 1))
+        doc.addSubview(line)
+        y += 1
+
+        var rows: [(name: String?, view: RowView)] = []
         if let error = lastError {
-            addRow(.error(error))
+            rows = [(nil, RowView(kind: .error(error)))]
         } else if lastText.isEmpty && lastResults.isEmpty {
-            addRow(lastRefresh == nil ? .loading : .notice("未找到已配置的提供商"))
+            rows = [(nil, RowView(kind: lastRefresh == nil ? .loading : .notice("未找到已配置的提供商")))]
         } else if !lastResults.isEmpty {
-            for result in lastResults {
-                addRow(.provider(result))
-            }
+            rows = lastResults.map { r in (r.name, RowView(kind: .provider(r))) }
         } else {
             for rawLine in lastText.split(separator: "\n", omittingEmptySubsequences: false) {
-                let line = String(rawLine)
-                guard !line.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
-                addRow(.text(line))
+                let text = String(rawLine)
+                guard !text.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
+                rows.append((nil, RowView(kind: .text(text))))
             }
         }
+        stack.setItems(rows)
+        stack.setFrameOrigin(NSPoint(x: 0, y: y))
+        y += stack.frame.height
 
         let stamp = lastRefresh.map { DateFormatter.localizedString(from: $0, dateStyle: .none, timeStyle: .short) } ?? "—"
-        addRow(.footer(stamp))
-        menu.addItem(.separator())
+        let footer = RowView(kind: .footer(stamp))
+        footer.setFrameOrigin(NSPoint(x: 0, y: y))
+        doc.addSubview(footer)
+        y += footer.frame.height + 2
 
-        let refreshItem = menu.addItem(withTitle: "立即刷新", action: #selector(refreshNow), keyEquivalent: "r")
-        refreshItem.target = self
-        refreshItem.keyEquivalentModifierMask = [.command]
-        self.refreshItem = refreshItem
-        let copyItem = menu.addItem(withTitle: "复制到剪贴板", action: #selector(copyAll), keyEquivalent: "c")
-        copyItem.target = self
-        copyItem.keyEquivalentModifierMask = [.command]
-        menu.addItem(.separator())
-        let quitItem = menu.addItem(withTitle: "退出 LLM Balance", action: #selector(quit), keyEquivalent: "q")
-        quitItem.target = self
-        quitItem.keyEquivalentModifierMask = [.command]
-    }
+        let barH: CGFloat = 26
+        let quitBtn = makeActionButton("退出", action: #selector(quit))
+        quitBtn.setFrameSize(NSSize(width: 46, height: 22))
+        quitBtn.setFrameOrigin(NSPoint(x: menuWidth - 20 - quitBtn.frame.width, y: y + 2))
+        let copyBtn = makeActionButton("复制", action: #selector(copyAll))
+        copyBtn.setFrameSize(NSSize(width: 46, height: 22))
+        copyBtn.setFrameOrigin(NSPoint(x: quitBtn.frame.minX - 6 - copyBtn.frame.width, y: y + 2))
+        let refreshBtn = makeActionButton("立即刷新", action: #selector(refreshNow))
+        refreshBtn.setFrameSize(NSSize(width: 62, height: 22))
+        refreshBtn.setFrameOrigin(NSPoint(x: copyBtn.frame.minX - 6 - refreshBtn.frame.width, y: y + 2))
+        for b in [quitBtn, copyBtn, refreshBtn] { doc.addSubview(b) }
+        copyButton = copyBtn
 
-    private func addRow(_ kind: RowKind) {
-        let item = NSMenuItem()
-        item.view = RowView(kind: kind)
-        item.isEnabled = false
-        menu.addItem(item)
+        let hint = NSTextField(labelWithString: "拖动卡片调整顶栏顺序")
+        hint.font = sysFont(11)
+        hint.textColor = .secondaryLabelColor
+        hint.frame = NSRect(x: 20, y: y + 4, width: max(0, refreshBtn.frame.minX - 26), height: 18)
+        hint.lineBreakMode = .byTruncatingTail
+        doc.addSubview(hint)
+        y += barH + 6
+
+        doc.frame = NSRect(x: 0, y: 0, width: menuWidth, height: y)
+        let maxH = max(240, (NSScreen.main?.visibleFrame.height ?? 900) - 40)
+        let panelH = min(y, maxH)
+        scrollView.frame = NSRect(x: 0, y: 0, width: menuWidth, height: panelH)
+        popover.contentSize = NSSize(width: menuWidth, height: panelH)
+        let maxScroll = max(0, y - panelH)
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: min(maxScroll, savedScrollY)))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
     }
 
     @objc private func refreshNow() {
-        refreshItem?.title = "刷新中 …"
         refresh()
     }
 
     @objc private func copyAll() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(lastText, forType: .string)
+        guard let btn = copyButton else { return }
+        btn.title = "已复制"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak btn] in
+            btn?.title = "复制"
+        }
     }
 
     @objc private func quit() {
