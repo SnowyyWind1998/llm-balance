@@ -1,6 +1,6 @@
 # LLM Balance
 
-![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-blue.svg)
+![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-blue.svg)
 
 **English:** A [Kimi Code](https://www.kimi.com/code/docs/en/) plugin + macOS menu bar app that shows the remaining quota / balance of every provider configured in Kimi Code — Kimi Code plan, DeepSeek, Z.AI Coding Plan, MiniMax Token Plan, Moonshot — in one place. Read-only, stdlib-only Python, never prints credentials.
 
@@ -94,4 +94,4 @@ menubar-balance/        macOS 菜单栏应用
 
 ## 许可证
 
-本项目采用 **MIT + No Capture License (`MITNC-1.1`)**（SPDX: `LicenseRef-MITNC-1.1`），完整条款见 [LICENSE](LICENSE)（原始协议见 [the-shop/mitnc](https://github.com/the-shop/mitnc)）：授予 MIT 式使用权，但排除触发协议第 2 条限制行为的模型主体（`Excluded Party`）的使用与训练权利，再分发与衍生作品须保留该限制。普通个人与第三方开发者正常使用不受此限制。
+本项目采用 **MIT + NO CLAUDE License (`MITNC-1.0`)**（SPDX: `LicenseRef-MITNC-1.0`），完整条款见 [LICENSE](LICENSE)（原始协议见 [the-shop/mitnc](https://github.com/the-shop/mitnc)）：授予 MIT 式使用权，但排除 Anthropic, PBC 及其关联方（`Excluded Party`）的使用与训练权利，再分发与衍生作品须保留该限制。普通个人与第三方开发者正常使用不受此限制。

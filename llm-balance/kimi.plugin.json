@@ -11,7 +11,7 @@
     "套餐",
     "minimax"
   ],
-  "license": "LicenseRef-MITNC-1.1",
+  "license": "LicenseRef-MITNC-1.0",
   "author": "SnowyyWind1998",
   "homepage": "https://github.com/SnowyyWind1998/llm-balance",
   "commands": "./commands/",
