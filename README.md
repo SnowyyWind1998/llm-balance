@@ -2,13 +2,13 @@
 
 ![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-blue.svg)
 
-**English:** A [Kimi Code](https://www.kimi.com/code/docs/en/) plugin + macOS menu bar app that shows the remaining quota / balance of every provider configured in Kimi Code — Kimi Code plan, DeepSeek, Z.AI Coding Plan, MiniMax Token Plan, Moonshot — in one place. Read-only, stdlib-only Python, never prints credentials.
+**English:** A [Kimi Code](https://www.kimi.com/code/docs/en/) plugin + macOS menu bar app that shows the remaining quota / balance of every provider configured in Kimi Code — Kimi Code plan, DeepSeek, Z.AI Coding Plan, MiniMax Token Plan, Moonshot — plus WorkBuddy credits from the local desktop client. Read-only, stdlib-only Python, never prints credentials.
 
 在 Kimi Code 里一键查看所有已配置提供商的余额与套餐额度，并在 macOS 菜单栏常驻显示。
 
 ## 功能
 
-- 一次查询所有提供商：Kimi Code 套餐额度（5 小时 / 7 天窗口、月额度、加油包）、DeepSeek 余额、Z.AI Coding Plan 额度、MiniMax Token Plan 额度（5 小时 / 周窗口）、Moonshot 开放平台余额
+- 一次查询所有提供商：Kimi Code 套餐额度（5 小时 / 7 天窗口、月额度、加油包）、DeepSeek 余额、Z.AI Coding Plan 额度、MiniMax Token Plan 额度（5 小时 / 周窗口）、Moonshot 开放平台余额、WorkBuddy 剩余积分
 - 直接复用 `~/.kimi-code/config.toml` 里已有的 `[providers.*]` 配置，无需重复填写密钥
 - 只读、零依赖：Python 3.8+ 标准库实现，输出中不会出现任何密钥
 - 两种使用形态：
@@ -24,6 +24,7 @@
 | DeepSeek | `base_url` 为 `api.deepseek.com` | 账户余额（充值 / 赠送） |
 | Z.AI | `base_url` 为 `api.z.ai` / `open.bigmodel.cn` | Coding Plan 5 小时 / 月度额度 |
 | MiniMax | `base_url` 含 `minimaxi.com` / `minimax.io` / `minimax.cn`（Token Plan 订阅 Key） | Token Plan 5 小时窗口 / 周额度（剩余百分比、重置时间） |
+| WorkBuddy | 本机 WorkBuddy / CodeBuddy 桌面端登录态（`workbuddy-desktop.info`，无需在 Kimi Code 配置） | 剩余积分（各积分包剩余 / 总量、最早到期时间） |
 
 > MiniMax 会自动按 `base_url` 选择国内（`api.minimaxi.com`）或国际（`api.minimax.io`）额度端点；遇到 key 区域不匹配时会自动尝试另一站点。
 
@@ -72,7 +73,9 @@ python3 llm-balance/scripts/balance.py --provider deepseek   # 只查指定提�
 2. `api_key_env` 指向的环境变量
 3. OAuth：`~/.kimi-code/credentials/<key>.json` 里的 `access_token`；即将过期时通过本地运行中的 Kimi Code 桌面端触发续期，无需手动刷新
 
-默认读取 `~/.kimi-code`，可通过 `KIMI_CODE_HOME` 环境变量指定其他目录。所有查询均为只读 GET 请求。
+默认读取 `~/.kimi-code`，可通过 `KIMI_CODE_HOME` 环境变量指定其他目录。所有查询都是只读的，不会修改任何账户状态。
+
+**WorkBuddy 是额外的本机数据源**：不读 `config.toml`，而是读取本机 WorkBuddy / CodeBuddy 桌面端的登录态（`~/.workbuddy/auth/` 或 `~/Library/Application Support/CodeBuddyExtension/.../workbuddy-desktop.info`，可用 `WORKBUDDY_AUTH_FILE` 覆盖）。新版客户端的令牌是加密存储的，插件调用 WorkBuddy 自带的 Electron 运行时在本机解密后再查询积分接口，全程不引入第三方依赖、不打印密钥；未安装或未登录 WorkBuddy 时自动跳过该提供商。
 
 ## 目录结构
 

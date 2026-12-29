@@ -368,6 +368,220 @@ ADAPTERS = {
 }
 
 
+# ---------- WorkBuddy (本机客户端登录态 + 积分接口) ----------
+
+WORKBUDDY_RESOURCE_PATH = "/v2/billing/meter/get-user-resource"
+WORKBUDDY_EXE_CANDIDATES = [
+    "/Applications/WorkBuddy.app/Contents/MacOS/Electron",
+    "/Applications/CodeBuddy.app/Contents/MacOS/Electron",
+]
+
+# 在 WorkBuddy 自带的 Electron 运行时里取 atRest 密钥并解开 $wbEncrypted 信封，
+# 这样无需给本插件引入任何第三方解密依赖。算法与客户端一致：AES-256-GCM + AAD。
+WORKBUDDY_DECRYPT_JS = r"""
+const crypto = require('crypto');
+const b = process._linkedBinding('electron_browser_workbuddy_storage');
+const p = JSON.parse(b.loggerGet());
+if (!p || typeof p.atRestSecretKey !== 'string') {
+  process.stdout.write(JSON.stringify({ error: 'no atRestSecretKey' }));
+  process.exit(0);
+}
+const key = crypto.createHash('sha256').update(p.atRestSecretKey, 'utf8').digest();
+function aad(env) {
+  const lp = (s) => {
+    const buf = Buffer.from(s, 'utf8');
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(buf.length);
+    return Buffer.concat([len, buf]);
+  };
+  const u32 = (n) => {
+    const buf = Buffer.alloc(4);
+    buf.writeUInt32BE(n);
+    return buf;
+  };
+  return Buffer.concat([
+    Buffer.from('WB-AAD\0', 'ascii'), Buffer.from([1]), lp('WBEV1'), lp('sym-v1'),
+    u32(env.suite || 1), lp(env.keyId || ''), Buffer.from([2]), Buffer.from([0]), Buffer.from([0]),
+  ]);
+}
+function open(encObj) {
+  const env = JSON.parse(Buffer.from(encObj.envelope, 'base64').toString('utf8'));
+  const d = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(env.nonce, 'base64'), { authTagLength: 16 });
+  d.setAAD(aad(env));
+  d.setAuthTag(Buffer.from(env.authTag, 'base64'));
+  return Buffer.concat([d.update(Buffer.from(env.ciphertext, 'base64')), d.final()]).toString('utf8');
+}
+let input = '';
+process.stdin.on('data', (c) => { input += c; });
+process.stdin.on('end', () => {
+  const payload = JSON.parse(input);
+  const out = {};
+  try { out.accessToken = open(payload.accessToken); } catch (e) { out.error = String(e); }
+  process.stdout.write(JSON.stringify(out));
+});
+"""
+
+
+def workbuddy_auth_file():
+    override = os.environ.get("WORKBUDDY_AUTH_FILE")
+    candidates = [override] if override else []
+    home = Path.home()
+    for name in ("workbuddy-desktop.info", "workbuddy-desktop-ai.info"):
+        candidates.append(str(home / ".workbuddy" / "auth" / name))
+        candidates.append(str(home / "Library" / "Application Support" / "CodeBuddyExtension" / "Data" / "Public" / "auth" / name))
+    for cand in candidates:
+        if cand and Path(cand).exists():
+            return Path(cand)
+    return None
+
+
+def workbuddy_decrypt(envelope_obj):
+    import subprocess
+    exe = next((p for p in WORKBUDDY_EXE_CANDIDATES if Path(p).exists()), os.environ.get("WORKBUDDY_EXE"))
+    if not exe:
+        raise ValueError("本机 WorkBuddy 凭据已加密，且未找到 WorkBuddy 桌面端用于解密")
+    env = {**os.environ, "ELECTRON_RUN_AS_NODE": "1"}
+    proc = subprocess.run(
+        [exe, "-e", WORKBUDDY_DECRYPT_JS],
+        input=json.dumps({"accessToken": envelope_obj}),
+        text=True, capture_output=True, env=env, timeout=20,
+    )
+    if proc.returncode != 0:
+        raise ValueError("WorkBuddy 凭据解密进程执行失败")
+    try:
+        out = json.loads(proc.stdout)
+    except ValueError:
+        raise ValueError("WorkBuddy 凭据解密进程返回异常") from None
+    token = out.get("accessToken")
+    if not token:
+        raise ValueError("WorkBuddy 凭据解密失败，请在桌面端重新登录后重试")
+    return token
+
+
+def workbuddy_credential(path):
+    try:
+        session = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise ValueError("无法读取 WorkBuddy 本机登录态文件") from None
+    auth = session.get("auth") or session
+    account = session.get("account") or {}
+    token = auth.get("accessToken")
+    if isinstance(token, dict) and token.get("$wbEncrypted") == 1:
+        token = workbuddy_decrypt(token)
+    if not isinstance(token, str) or not token:
+        raise ValueError("WorkBuddy 本机登录态中没有可用凭据，请先登录桌面端")
+    domain = auth.get("domain") or "www.workbuddy.cn"
+    uid = account.get("uid") or account.get("uin") or ""
+    expires_at = auth.get("expiresAt") or 0
+    if expires_at and expires_at / 1000 <= datetime.now().timestamp() + REFRESH_MARGIN:
+        raise ValueError("WorkBuddy 登录已过期，请打开 WorkBuddy 桌面端刷新登录后重试")
+    return token, uid, domain
+
+
+def parse_workbuddy(data):
+    code = data.get("code")
+    if code != 0:
+        raise ValueError(f"WorkBuddy 接口错误 {code}：{data.get('msg') or ''}".rstrip("："))
+    inner = ((data.get("data") or {}).get("Response") or {}).get("Data") or {}
+    accounts = inner.get("Accounts") or []
+    groups = {}
+    total_remain = 0
+    total_capacity = 0
+    soonest = None
+    for entry in accounts:
+        if not isinstance(entry, dict):
+            continue
+        remain = entry.get("CycleCapacityRemain", entry.get("CapacityRemain")) or 0
+        total = entry.get("CycleCapacitySize", entry.get("CapacitySize")) or 0
+        try:
+            remain, total = float(remain), float(total)
+        except (TypeError, ValueError):
+            continue
+        total_remain += remain
+        total_capacity += total
+        raw_end = entry.get("DeductionEndTime") or entry.get("ExpiredTime") or entry.get("CycleEndTime")
+        end = None
+        if isinstance(raw_end, (int, float)) and raw_end > 0:
+            end = raw_end * 1000 if raw_end < 1e12 else raw_end
+        elif isinstance(raw_end, str) and raw_end.strip():
+            try:
+                end = datetime.fromisoformat(raw_end.strip().replace(" ", "T")).timestamp() * 1000
+            except ValueError:
+                end = None
+        if remain > 0 and end and (soonest is None or end < soonest):
+            soonest = end
+        name = str(entry.get("PackageName") or entry.get("PackageCode") or "积分包")
+        short = name.replace("Buddy AI", "").replace("个人", "").strip() or name
+        g = groups.setdefault(short, {"remain": 0.0, "total": 0.0, "end": None})
+        g["remain"] += remain
+        g["total"] += total
+        if remain > 0 and end and (g["end"] is None or end < g["end"]):
+            g["end"] = end
+    used = max(0.0, total_capacity - total_remain)
+    used_ratio = (used / total_capacity) if total_capacity > 0 else None
+    windows = [{
+        "label": "剩余积分",
+        "used_ratio": used_ratio,
+        "used": int(used),
+        "total": int(total_capacity),
+        "reset": None,
+    }] if total_capacity > 0 else []
+    extras = []
+    for name, g in sorted(groups.items(), key=lambda kv: -kv[1]["remain"]):
+        if g["remain"] <= 0:
+            continue
+        line = f"{name} 剩余 {int(g['remain'])} / {int(g['total'])}"
+        if g["end"]:
+            line += f" · 最早 {fmt_time(g['end'])} 到期"
+        extras.append(line)
+    return {
+        "kind": "quota",
+        "windows": windows,
+        "extras": extras,
+        "plan": None,
+        "credits_remain": int(total_remain),
+        "credits_total": int(total_capacity),
+    }
+
+
+def query_workbuddy():
+    result = {"name": "WorkBuddy", "display": "WorkBuddy", "adapter": "workbuddy", "ok": False, "error": None, "kind_label": "剩余积分"}
+    path = workbuddy_auth_file()
+    if not path:
+        result["error"] = "未找到本机 WorkBuddy 登录态"
+        return result
+    try:
+        token, uid, domain = workbuddy_credential(path)
+        base = f"https://{domain}"
+        headers = {
+            "Accept": "application/json, text/plain, */*",
+            "Content-Type": "application/json",
+            "X-Requested-With": "XMLHttpRequest",
+            "Origin": base,
+            "Referer": f"{base}/",
+            "Authorization": f"Bearer {token}",
+            "X-Product": "SaaS",
+            "X-Domain": domain,
+        }
+        headers["X-User-Id" if uid else "X-No-User-Id"] = uid or "1"
+        headers["X-No-Enterprise-Id"] = "1"
+        req = urllib.request.Request(
+            f"{base}{WORKBUDDY_RESOURCE_PATH}",
+            data=json.dumps({"PageNumber": 1, "PageSize": 100}).encode(),
+            headers={**headers, "User-Agent": "llm-balance/0.1"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        result.update(parse_workbuddy(data))
+        result["ok"] = True
+    except urllib.error.HTTPError as e:
+        result["error"] = f"HTTP {e.code}：请确认 WorkBuddy 桌面端登录有效"
+    except (ConnectionError, ValueError, OSError, urllib.error.URLError) as e:
+        result["error"] = str(e)
+    return result
+
+
 def pick_adapter(provider):
     ptype = provider.get("type", "")
     host = urlparse(provider.get("base_url", "")).hostname or ""
@@ -469,10 +683,12 @@ def fetch_all(only=None):
     providers = parse_providers(home / "config.toml")
     if only:
         providers = {k: v for k, v in providers.items() if k in only or k.split("/")[-1] in only}
-    if not providers:
-        return []
+    include_workbuddy = not only or any(s.lower() == "workbuddy" for s in only)
     with ThreadPoolExecutor(max_workers=6) as pool:
-        return list(pool.map(lambda p: query_provider(home, p), providers.values()))
+        futures = [pool.submit(query_provider, home, p) for p in providers.values()]
+        if include_workbuddy and workbuddy_auth_file():
+            futures.append(pool.submit(query_workbuddy))
+        return [f.result() for f in futures]
 
 
 # ---------- rendering ----------
@@ -574,7 +790,7 @@ def render(results, compact=False):
     return "\n".join(lines).rstrip() + "\n"
 
 
-SHORT_LABELS = {"kimi-code": "K", "deepseek": "¥", "zai": "Z", "moonshot": "¥", "minimax": "M"}
+SHORT_LABELS = {"kimi-code": "K", "deepseek": "D", "zai": "Z", "moonshot": "MS", "minimax": "M", "workbuddy": "W"}
 LEVEL_RANK = {"ok": 0, "warn": 1, "err": 2, "crit": 3}
 
 
@@ -598,6 +814,17 @@ def summarize(results):
             parts.append((f"{short} !", "err"))
             bump("err")
             continue
+        if r.get("adapter") == "workbuddy":
+            remain = r.get("credits_remain")
+            total = r.get("credits_total") or 0
+            if remain is None:
+                parts.append((short, "ok"))
+                continue
+            ratio = (remain / total) if total else None
+            seg_level = "ok" if ratio is None else ("crit" if ratio < 0.10 else "warn" if ratio < 0.30 else "ok")
+            parts.append((f"{short} {remain}", seg_level))
+            bump(seg_level)
+            continue
         if r.get("windows"):
             ratios = [w.get("used_ratio") for w in r["windows"] if w.get("used_ratio") is not None]
             if not ratios:
@@ -614,7 +841,8 @@ def summarize(results):
             continue
         amount = sum(amounts)
         seg_level = "crit" if amount < 10 else "warn" if amount < 100 else "ok"
-        parts.append((f"¥{amount:.0f}" if amount >= 100 else f"¥{amount:.1f}", seg_level))
+        prefix = f"{short} " if short else ""
+        parts.append((f"{prefix}¥{amount:.0f}" if amount >= 100 else f"{prefix}¥{amount:.1f}", seg_level))
         bump(seg_level)
 
     segments = []
