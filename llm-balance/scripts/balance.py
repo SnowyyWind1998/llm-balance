@@ -323,11 +323,48 @@ def parse_zai(data):
     return {"kind": "quota", "windows": windows, "extras": [], "plan": d.get("level")}
 
 
+MINIMAX_URL_CN = "https://api.minimaxi.com/v1/token_plan/remains"
+MINIMAX_URL_GLOBAL = "https://api.minimax.io/v1/token_plan/remains"
+
+
+def parse_minimax(data):
+    base_resp = data.get("base_resp") or {}
+    code = base_resp.get("status_code")
+    if code not in (None, 0):
+        msg = str(base_resp.get("status_msg") or "").strip()
+        raise ValueError(f"MiniMax 接口错误 {code}：{msg}" if msg else f"MiniMax 接口错误 {code}")
+    remains = [m for m in data.get("model_remains") or [] if isinstance(m, dict)]
+    windows = []
+    for item in remains:
+        bucket = str(item.get("model_name") or "").strip()
+        prefix = f"{bucket} · " if len(remains) > 1 and bucket else ""
+        fields = (
+            ("5 小时窗口", "current_interval_remaining_percent", "current_interval_usage_count", "current_interval_total_count", "end_time"),
+            ("周额度", "current_weekly_remaining_percent", "current_weekly_usage_count", "current_weekly_total_count", "weekly_end_time"),
+        )
+        for label, pct_key, used_key, total_key, reset_key in fields:
+            w = {"label": prefix + label, "used_ratio": None, "reset": item.get(reset_key)}
+            pct, used, total = item.get(pct_key), item.get(used_key), item.get(total_key)
+            try:
+                # remaining_percent is authoritative; total_count can be pre-bonus.
+                if pct is not None:
+                    w["used_ratio"] = max(0.0, min(1.0, 1.0 - float(pct) / 100.0))
+                elif total and float(total) > 0 and used is not None:
+                    w["used_ratio"] = max(0.0, min(1.0, float(used) / float(total)))
+                    w["used"], w["total"] = int(float(used)), int(float(total))
+            except (TypeError, ValueError):
+                pass
+            if w["used_ratio"] is not None:
+                windows.append(w)
+    return {"kind": "quota", "windows": windows, "extras": [], "plan": None}
+
+
 ADAPTERS = {
     "kimi-code": ("套餐额度", parse_kimi_code),
     "moonshot": ("开放平台余额", parse_moonshot_balance),
     "deepseek": ("余额", parse_deepseek),
     "zai": ("套餐额度", parse_zai),
+    "minimax": ("套餐额度", parse_minimax),
 }
 
 
@@ -342,6 +379,8 @@ def pick_adapter(provider):
         return "deepseek"
     if host.endswith("z.ai") or host.endswith("bigmodel.cn"):
         return "zai"
+    if host.endswith(("minimaxi.com", "minimax.io", "minimax.cn")) or provider.get("api_key", "").startswith("sk-cp-"):
+        return "minimax"
     return None
 
 
@@ -356,7 +395,23 @@ def build_url(adapter, base_url):
     if adapter == "zai":
         host = urlparse(base).hostname or "api.z.ai"
         return f"https://{host}/api/monitor/usage/quota/limit"
+    if adapter == "minimax":
+        host = urlparse(base).hostname or ""
+        if host.endswith("minimax.io"):
+            return MINIMAX_URL_GLOBAL
+        return MINIMAX_URL_CN
     return base
+
+
+def fetch_minimax(base_url, headers):
+    primary = build_url("minimax", base_url)
+    fallback = MINIMAX_URL_GLOBAL if primary == MINIMAX_URL_CN else MINIMAX_URL_CN
+    data = {}
+    for url in (primary, fallback):
+        data = http_get_json(url, headers)
+        if (data.get("base_resp") or {}).get("status_code") not in (1004, 2049):
+            break
+    return data
 
 
 def query_provider(home, provider):
@@ -397,7 +452,8 @@ def query_provider(home, provider):
             return result
     url = build_url(adapter, provider.get("base_url", ""))
     try:
-        data = http_get_json(url, {"Authorization": f"Bearer {api_key}"})
+        headers = {"Authorization": f"Bearer {api_key}"}
+        data = fetch_minimax(provider.get("base_url", ""), headers) if adapter == "minimax" else http_get_json(url, headers)
         result.update(parser(data))
         result["ok"] = True
     except HttpError as e:
@@ -518,7 +574,7 @@ def render(results, compact=False):
     return "\n".join(lines).rstrip() + "\n"
 
 
-SHORT_LABELS = {"kimi-code": "K", "deepseek": "¥", "zai": "Z", "moonshot": "¥"}
+SHORT_LABELS = {"kimi-code": "K", "deepseek": "¥", "zai": "Z", "moonshot": "¥", "minimax": "M"}
 LEVEL_RANK = {"ok": 0, "warn": 1, "err": 2, "crit": 3}
 
 

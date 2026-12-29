@@ -2,13 +2,13 @@
 
 ![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-blue.svg)
 
-**English:** A [Kimi Code](https://www.kimi.com/code/docs/en/) plugin + macOS menu bar app that shows the remaining quota / balance of every provider configured in Kimi Code — Kimi Code plan, DeepSeek, Z.AI Coding Plan, Moonshot — in one place. Read-only, stdlib-only Python, never prints credentials.
+**English:** A [Kimi Code](https://www.kimi.com/code/docs/en/) plugin + macOS menu bar app that shows the remaining quota / balance of every provider configured in Kimi Code — Kimi Code plan, DeepSeek, Z.AI Coding Plan, MiniMax Token Plan, Moonshot — in one place. Read-only, stdlib-only Python, never prints credentials.
 
 在 Kimi Code 里一键查看所有已配置提供商的余额与套餐额度，并在 macOS 菜单栏常驻显示。
 
 ## 功能
 
-- 一次查询所有提供商：Kimi Code 套餐额度（5 小时 / 7 天窗口、月额度、加油包）、DeepSeek 余额、Z.AI Coding Plan 额度、Moonshot 开放平台余额
+- 一次查询所有提供商：Kimi Code 套餐额度（5 小时 / 7 天窗口、月额度、加油包）、DeepSeek 余额、Z.AI Coding Plan 额度、MiniMax Token Plan 额度（5 小时 / 周窗口）、Moonshot 开放平台余额
 - 直接复用 `~/.kimi-code/config.toml` 里已有的 `[providers.*]` 配置，无需重复填写密钥
 - 只读、零依赖：Python 3.8+ 标准库实现，输出中不会出现任何密钥
 - 两种使用形态：
@@ -23,6 +23,9 @@
 | Moonshot 开放平台 | `type = "kimi"` + `base_url` 为 `api.moonshot.ai` / `.cn` 且使用 `api_key` | 账户余额（充值 / 赠送） |
 | DeepSeek | `base_url` 为 `api.deepseek.com` | 账户余额（充值 / 赠送） |
 | Z.AI | `base_url` 为 `api.z.ai` / `open.bigmodel.cn` | Coding Plan 5 小时 / 月度额度 |
+| MiniMax | `base_url` 含 `minimaxi.com` / `minimax.io` / `minimax.cn`（Token Plan 订阅 Key） | Token Plan 5 小时窗口 / 周额度（剩余百分比、重置时间） |
+
+> MiniMax 会自动按 `base_url` 选择国内（`api.minimaxi.com`）或国际（`api.minimax.io`）额度端点；遇到 key 区域不匹配时会自动尝试另一站点。
 
 ## 安装
 
