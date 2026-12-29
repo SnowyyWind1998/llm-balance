@@ -790,7 +790,7 @@ def render(results, compact=False):
     return "\n".join(lines).rstrip() + "\n"
 
 
-SHORT_LABELS = {"kimi-code": "K", "deepseek": "D", "zai": "Z", "moonshot": "MS", "minimax": "M", "workbuddy": "W"}
+SHORT_LABELS = {"kimi-code": "K", "deepseek": "D", "zai": "Z", "moonshot": "MS", "minimax": "M", "workbuddy": "WB"}
 LEVEL_RANK = {"ok": 0, "warn": 1, "err": 2, "crit": 3}
 
 

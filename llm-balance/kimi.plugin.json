@@ -1,6 +1,6 @@
 {
   "name": "llm-balance",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "查看 Kimi Code 套餐额度以及 DeepSeek / Z.AI / MiniMax / Moonshot 等提供商的余额与订阅额度，支持 WorkBuddy 剩余积分",
   "keywords": [
     "quota",

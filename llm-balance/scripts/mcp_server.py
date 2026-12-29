@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import balance  # noqa: E402
 
 SERVER_NAME = "llm-balance"
-SERVER_VERSION = "0.4.0"
+SERVER_VERSION = "0.4.1"
 
 TOOLS = [{
     "name": "get_balances",
