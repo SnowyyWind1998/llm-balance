@@ -241,6 +241,24 @@ func translucent(_ base: NSColor, _ alpha: CGFloat) -> NSColor {
     }
 }
 
+func dynamicColor(_ dark: NSColor, _ light: NSColor) -> NSColor {
+    NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
+    }
+}
+
+func solid(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat) -> NSColor {
+    NSColor(calibratedRed: r, green: g, blue: b, alpha: 1)
+}
+
+let popupBackgroundColor = dynamicColor(solid(0.085, 0.085, 0.100), solid(0.95, 0.95, 0.965))
+let cardFillColor = dynamicColor(solid(0.145, 0.145, 0.165), solid(1.0, 1.0, 1.0))
+let cardStrokeColor = dynamicColor(solid(0.26, 0.26, 0.30), solid(0.84, 0.84, 0.87))
+let pillFillColor = dynamicColor(solid(0.22, 0.22, 0.25), solid(0.90, 0.90, 0.93))
+let trackFillColor = dynamicColor(solid(0.25, 0.25, 0.29), solid(0.86, 0.86, 0.89))
+let secondaryInk = dynamicColor(solid(0.82, 0.82, 0.86), solid(0.25, 0.25, 0.29))
+let tertiaryInk = dynamicColor(solid(0.62, 0.62, 0.68), solid(0.42, 0.42, 0.47))
+
 func remainingLevel(_ ratio: Double) -> Level {
     let remaining = 1 - ratio
     if remaining < 0.10 { return .crit }
@@ -511,9 +529,17 @@ final class RowView: NSView {
         let rect = NSRect(x: Metrics.cardGap, y: Metrics.cardGap, width: bounds.width - Metrics.cardGap * 2, height: bounds.height - Metrics.cardGap * 2)
         let path = NSBezierPath(roundedRect: rect, xRadius: 11, yRadius: 11)
         let tinted = level != .ok
-        (tinted ? translucent(level.base, 0.14) : translucent(.labelColor, 0.075)).setFill()
+        if tinted {
+            translucent(level.base, 0.16).setFill()
+        } else {
+            cardFillColor.setFill()
+        }
         path.fill()
-        (tinted ? translucent(level.base, 0.45) : translucent(.labelColor, 0.16)).setStroke()
+        if tinted {
+            translucent(level.base, 0.50).setStroke()
+        } else {
+            cardStrokeColor.setStroke()
+        }
         path.lineWidth = 1
         path.stroke()
     }
@@ -530,10 +556,14 @@ final class RowView: NSView {
 
         guard !tag.isEmpty else { return }
         let tinted = level != .ok
-        let caption = text(tag, font: sysFont(10.5, .medium), color: tinted ? level.ink : translucent(.labelColor, 0.80))
+        let caption = text(tag, font: sysFont(10.5, .medium), color: tinted ? level.ink : secondaryInk)
         let width = textWidth(caption) + 16
         let rect = NSRect(x: contentRight - width, y: centerY - 9, width: width, height: 18)
-        (tinted ? translucent(level.base, 0.20) : translucent(.labelColor, 0.12)).setFill()
+        if tinted {
+            translucent(level.base, 0.20).setFill()
+        } else {
+            pillFillColor.setFill()
+        }
         NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6).fill()
         drawText(caption, x: rect.minX + 8, centerY: centerY)
     }
@@ -579,7 +609,7 @@ final class RowView: NSView {
         }
         if windows.isEmpty && balances.isEmpty && extras.isEmpty {
             y += Metrics.balanceGap
-            drawText(text("接口未返回任何额度 / 余额字段", font: sysFont(11.5, .regular), color: translucent(.labelColor, 0.65)),
+            drawText(text("接口未返回任何额度 / 余额字段", font: sysFont(11.5, .regular), color: tertiaryInk),
                      x: contentLeft, centerY: y + Metrics.emptyH / 2)
         }
     }
@@ -601,18 +631,18 @@ final class RowView: NSView {
 
         let state = window.usedRatio.map { remainingLevel($0) } ?? .ok
         let headline = NSMutableAttributedString()
-        headline.append(text("剩余 ", font: sysFont(11, .regular), color: translucent(.labelColor, 0.70)))
+        headline.append(text("剩余 ", font: sysFont(11, .regular), color: tertiaryInk))
         if let ratio = window.usedRatio {
             let remaining = max(0, 1 - ratio)
             headline.append(text(String(format: "%.1f%%", remaining * 100), font: monoFont(12.5, .semibold), color: state.ink))
         } else {
-            headline.append(text("—", font: monoFont(12.5, .semibold), color: translucent(.labelColor, 0.60)))
+            headline.append(text("—", font: monoFont(12.5, .semibold), color: tertiaryInk))
         }
         drawTextRight(headline, right: contentRight, centerY: lineCenter)
 
         let barRect = NSRect(x: contentLeft, y: lineTop + Metrics.line1H + Metrics.lineGap1, width: contentWidth, height: Metrics.barH)
         let radius = Metrics.barH / 2
-        translucent(.labelColor, 0.16).setFill()
+        trackFillColor.setFill()
         NSBezierPath(roundedRect: barRect, xRadius: radius, yRadius: radius).fill()
         // A stacked bar splits the used part into labelled shares: first share in the
         // state colour, later shares in a lighter tint of it, remainder stays the track.
@@ -644,21 +674,21 @@ final class RowView: NSView {
                     meta.append(text("    ", font: sysFont(11, .regular), color: .labelColor))
                 }
                 meta.append(text("● ", font: sysFont(9, .regular), color: segmentColor(state, index)))
-                meta.append(text(segment.label + " ", font: sysFont(11, .regular), color: translucent(.labelColor, 0.72)))
+                meta.append(text(segment.label + " ", font: sysFont(11, .regular), color: secondaryInk))
                 meta.append(text(formatPercent(segment.ratio), font: monoFont(11, .regular), color: .labelColor))
             }
         } else if let used = window.used, let total = window.total {
-            meta.append(text("已用 ", font: sysFont(11, .regular), color: translucent(.labelColor, 0.72)))
+            meta.append(text("已用 ", font: sysFont(11, .regular), color: secondaryInk))
             meta.append(text("\(formatCount(used)) / \(formatCount(total))", font: monoFont(11, .regular), color: .labelColor))
         } else if let ratio = window.usedRatio {
-            meta.append(text("已用 ", font: sysFont(11, .regular), color: translucent(.labelColor, 0.72)))
+            meta.append(text("已用 ", font: sysFont(11, .regular), color: secondaryInk))
             meta.append(text(formatPercent(ratio), font: monoFont(11, .regular), color: .labelColor))
         }
         if meta.length > 0 {
             drawText(meta, x: contentLeft, centerY: metaCenter)
         }
         if let date = window.reset?.date {
-            let caption = text("重置 " + resetFormatter.string(from: date), font: monoFont(11, .regular), color: translucent(.labelColor, 0.72))
+            let caption = text("重置 " + resetFormatter.string(from: date), font: monoFont(11, .regular), color: secondaryInk)
             drawTextRight(caption, right: contentRight, centerY: metaCenter)
         }
     }
@@ -668,27 +698,27 @@ final class RowView: NSView {
         let value = balance.total.flatMap { Double($0) }
         let state = value.map { balanceLevel($0) } ?? .ok
 
-        let currency = text(balance.currency, font: sysFont(10.5, .semibold), color: translucent(.labelColor, 0.78))
+        let currency = text(balance.currency, font: sysFont(10.5, .semibold), color: secondaryInk)
         let pillWidth = textWidth(currency) + 12
         let pillRect = NSRect(x: contentLeft, y: centerY - 8.5, width: pillWidth, height: 17)
-        translucent(.labelColor, 0.12).setFill()
+        pillFillColor.setFill()
         NSBezierPath(roundedRect: pillRect, xRadius: 5, yRadius: 5).fill()
         drawText(currency, x: pillRect.minX + 6, centerY: centerY)
 
         let amountString = value.map { String(format: "%.2f", $0) } ?? (balance.total ?? "未知")
-        let amount = text(amountString, font: monoFont(21, .semibold), color: value == nil ? translucent(.labelColor, 0.60) : state.ink)
+        let amount = text(amountString, font: monoFont(21, .semibold), color: value == nil ? tertiaryInk : state.ink)
         drawText(amount, x: pillRect.maxX + 7, centerY: centerY)
 
         let detail = NSMutableAttributedString()
         if let topped = balance.toppedUp {
-            detail.append(text("充值 ", font: sysFont(11, .regular), color: translucent(.labelColor, 0.70)))
+            detail.append(text("充值 ", font: sysFont(11, .regular), color: tertiaryInk))
             detail.append(text(topped, font: monoFont(11, .regular), color: .labelColor))
         }
         if let granted = balance.granted {
             if detail.length > 0 {
-                detail.append(text("  ·  ", font: sysFont(11, .regular), color: translucent(.labelColor, 0.40)))
+                detail.append(text("  ·  ", font: sysFont(11, .regular), color: tertiaryInk))
             }
-            detail.append(text("赠送 ", font: sysFont(11, .regular), color: translucent(.labelColor, 0.70)))
+            detail.append(text("赠送 ", font: sysFont(11, .regular), color: tertiaryInk))
             detail.append(text(granted, font: monoFont(11, .regular), color: .labelColor))
         }
         if detail.length > 0 {
@@ -701,13 +731,13 @@ final class RowView: NSView {
         style.lineBreakMode = .byTruncatingTail
         let caption = NSAttributedString(string: extra, attributes: [
             .font: monoFont(11, .regular),
-            .foregroundColor: translucent(.labelColor, 0.88),
+            .foregroundColor: secondaryInk,
             .paragraphStyle: style,
         ])
         let lineHeight = ceil(caption.size().height)
         let width = min(textWidth(caption), contentWidth - 16) + 16
         let rect = NSRect(x: contentLeft, y: top + Metrics.extraGap, width: width, height: Metrics.extraH)
-        translucent(.labelColor, 0.10).setFill()
+        pillFillColor.setFill()
         NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6).fill()
         caption.draw(with: NSRect(x: rect.minX + 8, y: rect.minY + (Metrics.extraH - lineHeight) / 2, width: width - 16, height: lineHeight),
                      options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
@@ -728,7 +758,7 @@ final class RowView: NSView {
     }
 
     private func paintNotice(_ message: String) {
-        drawText(text(message, font: sysFont(12, .regular), color: translucent(.labelColor, 0.75)), x: 20, centerY: 21)
+        drawText(text(message, font: sysFont(12, .regular), color: secondaryInk), x: 20, centerY: 21)
     }
 
     private func paintText(_ line: String) {
@@ -737,7 +767,7 @@ final class RowView: NSView {
     }
 
     private func paintFooter(_ stamp: String) {
-        let line = text("上次刷新 \(stamp) · 每 \(Int(refreshInterval)) 秒自动刷新", font: monoFont(11, .regular), color: translucent(.labelColor, 0.65))
+        let line = text("上次刷新 \(stamp) · 每 \(Int(refreshInterval)) 秒自动刷新", font: monoFont(11, .regular), color: tertiaryInk)
         drawText(line, x: 20, centerY: 15)
     }
 }
@@ -759,6 +789,14 @@ final class PopoverContainerView: NSView {
     var onShortcut: ((String) -> Void)?
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            popupBackgroundColor.setFill()
+            dirtyRect.fill()
+        }
+        super.draw(dirtyRect)
+    }
 
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 {
@@ -1253,7 +1291,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         let hint = NSTextField(labelWithString: "拖动卡片调整顶栏顺序")
         hint.font = sysFont(11)
-        hint.textColor = translucent(.labelColor, 0.65)
+        hint.textColor = tertiaryInk
         hint.frame = NSRect(x: 20, y: y + 4, width: max(0, refreshBtn.frame.minX - 26), height: 18)
         hint.lineBreakMode = .byTruncatingTail
         doc.addSubview(hint)
