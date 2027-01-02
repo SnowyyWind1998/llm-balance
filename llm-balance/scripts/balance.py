@@ -582,6 +582,209 @@ def query_workbuddy():
     return result
 
 
+# ---------- Codex (ChatGPT 订阅额度) ----------
+
+def codex_auth_file():
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    path = home / "auth.json"
+    return path if path.exists() else None
+
+
+def parse_codex(data):
+    windows = []
+    rate = data.get("rate_limit") or {}
+    for key in ("primary_window", "secondary_window"):
+        w = rate.get(key)
+        if not isinstance(w, dict):
+            continue
+        seconds = w.get("limit_window_seconds") or 0
+        if seconds >= 604800:
+            label = "周额度"
+        elif seconds >= 86400:
+            label = f"{seconds // 86400} 天窗口"
+        elif seconds >= 3600:
+            label = f"{seconds // 3600} 小时窗口"
+        else:
+            label = f"{max(1, seconds // 60)} 分钟窗口"
+        used = w.get("used_percent")
+        reset_at = w.get("reset_at") or 0
+        windows.append({
+            "label": label,
+            "used_ratio": (used / 100.0) if isinstance(used, (int, float)) else None,
+            "reset": reset_at * 1000 if reset_at else None,
+        })
+    extras = []
+    credits = data.get("credits") or {}
+    if credits.get("has_credits") and credits.get("balance") not in (None, ""):
+        extras.append(f"Credits {credits['balance']}")
+    return {"kind": "quota", "windows": windows, "extras": extras, "plan": data.get("plan_type")}
+
+
+def query_codex():
+    result = {"name": "Codex", "display": "Codex", "adapter": "codex", "ok": False, "error": None, "kind_label": "套餐额度"}
+    path = codex_auth_file()
+    if not path:
+        result["error"] = "未找到 Codex 登录态"
+        return result
+    try:
+        auth = json.loads(path.read_text(encoding="utf-8"))
+        tokens = auth.get("tokens") or {}
+        token = tokens.get("access_token")
+        if not token:
+            result["error"] = "Codex 未使用 ChatGPT 账号登录"
+            return result
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json", "User-Agent": "codex-cli/1.0"}
+        if tokens.get("account_id"):
+            headers["chatgpt-account-id"] = tokens["account_id"]
+        data = http_get_json("https://chatgpt.com/backend-api/wham/usage", headers)
+        result.update(parse_codex(data))
+        result["ok"] = True
+    except HttpError as e:
+        result["error"] = "Codex 登录已过期，请在 Codex 中重新登录" if e.code == 401 else str(e)
+    except (ConnectionError, ValueError, OSError) as e:
+        result["error"] = str(e)
+    return result
+
+
+# ---------- Antigravity (反重力，本地 Language Server) ----------
+
+def antigravity_listen_ports(pid):
+    import subprocess
+    try:
+        out = subprocess.run(["lsof", "-iTCP", "-sTCP:LISTEN", "-P", "-a", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    ports = []
+    for m in re.finditer(r"(?:localhost|127\.0\.0\.1):(\d+)\s+\(LISTEN\)", out):
+        port = int(m.group(1))
+        if port not in ports:
+            ports.append(port)
+    return ports
+
+
+def antigravity_csrf_tokens():
+    # 新版 Antigravity 把 language server 的 CSRF token 写在客户端本地存储里。
+    root = Path.home() / "Library" / "Application Support" / "Antigravity" / "Local Storage" / "leveldb"
+    tokens = []
+    try:
+        files = sorted(root.glob("*.log"), key=lambda p: p.stat().st_mtime)
+    except OSError:
+        return tokens
+    pattern = re.compile(rb"agy_session_csrf_token[\s\S]{0,12}?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
+    for path in files:
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            continue
+        for m in pattern.finditer(raw):
+            token = m.group(1).decode()
+            if token not in tokens:
+                tokens.append(token)
+    return list(reversed(tokens[-6:]))
+
+
+def antigravity_server():
+    import subprocess
+    try:
+        out = subprocess.run(["ps", "-ax", "-o", "pid,command"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in out.splitlines():
+        if "language_server" not in line or "antigravity" not in line.lower():
+            continue
+        try:
+            pid = int(line.split(None, 1)[0])
+        except (ValueError, IndexError):
+            continue
+        ports, tokens = [], []
+        m = re.search(r"--extension_server_port[=\s]+(\d+)", line)
+        c = re.search(r"--csrf_token[=\s]+([A-Za-z0-9_\-]+)", line)
+        if m:
+            base = int(m.group(1))
+            ports = [base + 1, base]
+        if c:
+            tokens = [c.group(1)]
+        if not ports:
+            ports = antigravity_listen_ports(pid)
+        if not tokens:
+            tokens = antigravity_csrf_tokens()
+        if ports and tokens:
+            return ports, tokens
+    return None
+
+
+def antigravity_rpc(scheme, port, csrf):
+    import ssl
+    req = urllib.request.Request(
+        f"{scheme}://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/GetUserStatus",
+        data=b"{}",
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "x-codeium-csrf-token": csrf,
+            "User-Agent": "llm-balance/0.1",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=3, context=ssl._create_unverified_context()) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def parse_antigravity(data):
+    us = data.get("userStatus") or data
+    configs = (us.get("cascadeModelConfigData") or {}).get("clientModelConfigs") or []
+    groups = {}
+    for cfg in configs:
+        if not isinstance(cfg, dict):
+            continue
+        quota = cfg.get("quotaInfo") or {}
+        remaining = quota.get("remainingFraction")
+        if remaining is None:
+            continue
+        label = str(cfg.get("label") or cfg.get("modelName") or cfg.get("model") or "模型")
+        try:
+            used_ratio = max(0.0, min(1.0, 1.0 - float(remaining)))
+        except (TypeError, ValueError):
+            continue
+        reset = quota.get("resetTime")
+        if isinstance(reset, (int, float)):
+            reset = reset * 1000 if reset < 1e12 else reset
+        # 同一模型系列的高/中/低档位共享额度，按系列聚合避免重复行。
+        series = re.sub(r"\s*\((High|Medium|Low|XHigh|Max|Min)\)\s*$", "", label).strip() or label
+        current = groups.get(series)
+        if current is None or used_ratio > (current["used_ratio"] or 0):
+            groups[series] = {"label": series, "used_ratio": used_ratio, "reset": reset}
+    windows = sorted(groups.values(), key=lambda w: -(w["used_ratio"] or 0))
+    extras = []
+    status = us.get("planStatus") or {}
+    for key, label in (("availablePromptCredits", "Prompt Credits"), ("availableFlowCredits", "Flow Credits")):
+        if status.get(key) is not None:
+            extras.append(f"{label} {status[key]}")
+    plan = ((us.get("planStatus") or {}).get("planInfo") or {}).get("planName") or (us.get("planInfo") or {}).get("planName") or (us.get("plan") or {}).get("planName")
+    return {"kind": "quota", "windows": windows, "extras": extras, "plan": plan}
+
+
+def query_antigravity():
+    result = {"name": "Antigravity", "display": "Antigravity", "adapter": "antigravity", "ok": False, "error": None, "kind_label": "套餐额度"}
+    server = antigravity_server()
+    if not server:
+        result["error"] = "反重力未启动"
+        return result
+    ports, tokens = server
+    for token in tokens[:4]:
+        for port in ports[:3]:
+            for scheme in ("http", "https"):
+                try:
+                    data = antigravity_rpc(scheme, port, token)
+                    result.update(parse_antigravity(data))
+                    result["ok"] = True
+                    return result
+                except Exception:
+                    continue
+    result["error"] = "无法连接反重力本地服务（认证或端口不匹配）"
+    return result
+
+
 def pick_adapter(provider):
     ptype = provider.get("type", "")
     host = urlparse(provider.get("base_url", "")).hostname or ""
@@ -684,10 +887,16 @@ def fetch_all(only=None):
     if only:
         providers = {k: v for k, v in providers.items() if k in only or k.split("/")[-1] in only}
     include_workbuddy = not only or any(s.lower() == "workbuddy" for s in only)
+    include_codex = not only or any(s.lower() == "codex" for s in only)
+    include_ag = not only or any(s.lower() in ("antigravity", "ag") for s in only)
     with ThreadPoolExecutor(max_workers=6) as pool:
         futures = [pool.submit(query_provider, home, p) for p in providers.values()]
         if include_workbuddy and workbuddy_auth_file():
             futures.append(pool.submit(query_workbuddy))
+        if include_codex and codex_auth_file():
+            futures.append(pool.submit(query_codex))
+        if include_ag and antigravity_server():
+            futures.append(pool.submit(query_antigravity))
         return [f.result() for f in futures]
 
 
@@ -790,7 +999,7 @@ def render(results, compact=False):
     return "\n".join(lines).rstrip() + "\n"
 
 
-SHORT_LABELS = {"kimi-code": "K", "deepseek": "D", "zai": "Z", "moonshot": "MS", "minimax": "M", "workbuddy": "WB"}
+SHORT_LABELS = {"kimi-code": "K", "deepseek": "D", "zai": "Z", "moonshot": "MS", "minimax": "M", "workbuddy": "WB", "codex": "C", "antigravity": "AG"}
 LEVEL_RANK = {"ok": 0, "warn": 1, "err": 2, "crit": 3}
 
 

@@ -370,7 +370,7 @@ enum Metrics {
 
 enum RowKind {
     case masthead(status: String, failed: Bool)
-    case provider(ProviderResult)
+    case provider(ProviderResult, pinned: Bool)
     case error(String)
     case loading
     case notice(String)
@@ -400,8 +400,11 @@ enum LineText {
 final class RowView: NSView {
     private let kind: RowKind
     private let spinner = NSProgressIndicator()
+    private let pinButton = NSButton()
+    private var isPinned = false
     var providerName: String?
     var onProviderDragStart: ((String, NSEvent) -> Void)?
+    var onPinToggle: ((String, Bool) -> Void)?
 
     private var contentLeft: CGFloat { 20 }
     private var contentRight: CGFloat { bounds.width - 20 }
@@ -419,6 +422,17 @@ final class RowView: NSView {
             addSubview(spinner)
             spinner.startAnimation(nil)
         }
+        if case .provider(_, let pinned) = kind {
+            isPinned = pinned
+            pinButton.frame = NSRect(x: menuWidth - 46, y: 12, width: 26, height: 22)
+            pinButton.isBordered = false
+            pinButton.imagePosition = .imageOnly
+            pinButton.target = self
+            pinButton.action = #selector(togglePin)
+            pinButton.focusRingType = .none
+            addSubview(pinButton)
+            updatePinButton()
+        }
     }
 
     required init?(coder: NSCoder) {
@@ -429,11 +443,38 @@ final class RowView: NSView {
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        if providerName != nil, pinButton.frame.contains(convert(point, from: superview)) {
+            return self
+        }
+        return super.hitTest(point)
+    }
+
     override func mouseDown(with event: NSEvent) {
+        if providerName != nil, pinButton.frame.contains(convert(event.locationInWindow, from: nil)) {
+            togglePin()
+            _ = NSApp.nextEvent(matching: .leftMouseUp, until: .distantFuture, inMode: .eventTracking, dequeue: true)
+            return
+        }
         log("row mouseDown \(providerName ?? "-")")
         if let name = providerName, let handler = onProviderDragStart {
             handler(name, event)
         }
+    }
+
+    @objc private func togglePin() {
+        guard let name = providerName else { return }
+        isPinned.toggle()
+        updatePinButton()
+        onPinToggle?(name, isPinned)
+    }
+
+    private func updatePinButton() {
+        let color: NSColor = isPinned ? .controlAccentColor : tertiaryInk
+        pinButton.image = symbolImage(isPinned ? "pin.fill" : "pin", size: 12.5, weight: .semibold, color: color)
+        let caption = isPinned ? "取消在顶栏显示" : "在顶栏显示"
+        pinButton.toolTip = caption
+        pinButton.setAccessibilityLabel(caption)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -446,7 +487,7 @@ final class RowView: NSView {
         switch kind {
         case .masthead:
             return 38
-        case .provider(let result):
+        case .provider(let result, _):
             return providerHeight(result)
         case .error(let message):
             return Metrics.cardGap + Metrics.padTop + Metrics.headerH + Metrics.errorGap + ErrorText.height(message) + Metrics.padBottom + Metrics.cardGap
@@ -483,7 +524,7 @@ final class RowView: NSView {
         switch kind {
         case .masthead(let status, let failed):
             paintMasthead(status: status, failed: failed)
-        case .provider(let result):
+        case .provider(let result, _):
             paintProvider(result)
         case .error(let message):
             paintError(message)
@@ -554,7 +595,8 @@ final class RowView: NSView {
         let tinted = level != .ok
         let caption = text(tag, font: sysFont(10.5, .medium), color: tinted ? level.ink : secondaryInk)
         let width = textWidth(caption) + 16
-        let rect = NSRect(x: contentRight - width, y: centerY - 9, width: width, height: 18)
+        let tagRight = contentRight - (providerName == nil ? 0 : 32)
+        let rect = NSRect(x: tagRight - width, y: centerY - 9, width: width, height: 18)
         if tinted {
             translucent(level.base, 0.20).setFill()
         } else {
@@ -836,11 +878,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var refreshItem: NSMenuItem?
     private var lastTitleByName: [String: TitleSegment] = [:]
     private var providerOrder: [String] = []
+    private var unpinnedProviders: Set<String> = []
 
     private let orderDefaultsKey = "providerOrder"
+    private let unpinnedDefaultsKey = "unpinnedProviders"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         providerOrder = UserDefaults.standard.stringArray(forKey: orderDefaultsKey) ?? []
+        unpinnedProviders = Set(UserDefaults.standard.stringArray(forKey: unpinnedDefaultsKey) ?? [])
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         menu.delegate = self
         dragTracker.onFinish = { [weak self] names in self?.applyDragOrder(names) }
@@ -918,14 +963,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func currentTitleSegments() -> [TitleSegment] {
         var out: [TitleSegment] = []
-        for r in lastResults where lastTitleByName[r.name] != nil {
+        for r in lastResults where !unpinnedProviders.contains(r.name) && lastTitleByName[r.name] != nil {
             if !out.isEmpty { out.append(TitleSegment(text: " · ", level: "sep")) }
             out.append(lastTitleByName[r.name]!)
         }
         if out.isEmpty {
-            return [TitleSegment(text: "余额 …", level: "ok")]
+            return [TitleSegment(text: lastResults.isEmpty ? "余额 …" : "余额", level: "ok")]
         }
         return out
+    }
+
+    private func toggleProviderPin(_ name: String, pinned: Bool) {
+        if pinned {
+            unpinnedProviders.remove(name)
+        } else {
+            unpinnedProviders.insert(name)
+        }
+        UserDefaults.standard.set(unpinnedProviders.sorted(), forKey: unpinnedDefaultsKey)
+        let segments = currentTitleSegments()
+        if menuIsOpen {
+            pendingTitle = segments
+        } else {
+            setStatus(segments)
+        }
+        log("\(pinned ? "pinned" : "unpinned") \(name)")
     }
 
     private func applyDragOrder(_ names: [String]) {
@@ -959,7 +1020,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             lastStatus = payload.status
             lastRefresh = Date()
             let titleSegments = currentTitleSegments()
-            show(titleSegments.count > 1 ? titleSegments : (payload.segments ?? [TitleSegment(text: payload.title, level: payload.status)]))
+            let hasCachedTitles = lastResults.contains { lastTitleByName[$0.name] != nil }
+            show(hasCachedTitles ? titleSegments : (payload.segments ?? [TitleSegment(text: payload.title, level: payload.status)]))
             log("failed \(payload.title) — \(details)")
             return
         }
@@ -1043,7 +1105,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             addRow(lastRefresh == nil ? .loading : .notice("未找到已配置的提供商"))
         } else if !lastResults.isEmpty {
             for result in lastResults {
-                let view = addRow(.provider(result), provider: result.name)
+                let view = addRow(.provider(result, pinned: !unpinnedProviders.contains(result.name)), provider: result.name)
                 dragTracker.rowHeights.append((result.name, view.frame.height))
             }
         } else {
@@ -1081,6 +1143,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if name != nil {
             view.onProviderDragStart = { [weak self] provider, event in
                 self?.dragTracker.start(provider: provider, event: event)
+            }
+            view.onPinToggle = { [weak self] provider, pinned in
+                self?.toggleProviderPin(provider, pinned: pinned)
             }
         }
         let item = NSMenuItem()

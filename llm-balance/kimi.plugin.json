@@ -1,7 +1,7 @@
 {
   "name": "llm-balance",
-  "version": "0.4.1",
-  "description": "查看 Kimi Code 套餐额度以及 DeepSeek / Z.AI / MiniMax / Moonshot 等提供商的余额与订阅额度，支持 WorkBuddy 剩余积分",
+  "version": "0.6.0",
+  "description": "查看 Kimi Code 套餐额度以及 DeepSeek / Z.AI / MiniMax / Moonshot 等提供商的余额与订阅额度，支持 WorkBuddy 积分、Codex 与 Antigravity 额度",
   "keywords": [
     "quota",
     "balance",
@@ -27,7 +27,7 @@
     "defaultLocale": "zh-CN",
     "displayName": "LLM Balance",
     "shortDescription": "多提供商余额 / 套餐额度一览",
-    "longDescription": "读取 ~/.kimi-code/config.toml 中已配置的提供商，一键查询 Kimi Code 套餐额度（5 小时 / 7 天窗口、加油包）、DeepSeek 余额、Z.AI Coding Plan 额度、MiniMax Token Plan 额度（5 小时 / 周窗口）、Moonshot 开放平台余额，以及本机 WorkBuddy 客户端的剩余积分。只读，不打印任何密钥。",
+    "longDescription": "读取 ~/.kimi-code/config.toml 中已配置的提供商，一键查询 Kimi Code 套餐额度（5 小时 / 7 天窗口、加油包）、DeepSeek 余额、Z.AI Coding Plan 额度、MiniMax Token Plan 额度（5 小时 / 周窗口）、Moonshot 开放平台余额，以及本机 WorkBuddy 剩余积分、Codex（ChatGPT 订阅）额度和 Antigravity（反重力）各模型系列额度。只读，不打印任何密钥。",
     "developerName": "SnowyyWind1998",
     "websiteURL": "https://github.com/SnowyyWind1998/llm-balance"
   }
