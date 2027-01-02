@@ -9,3 +9,6 @@ __pycache__/
 .build/
 *.build/
 *.app/
+
+# local test artifacts
+.pin-test/
